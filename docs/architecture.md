@@ -1,0 +1,243 @@
+# 架构文档（MSU2 Web Console v2）
+
+> 面向后续维护与二次开发：读完本文可以理解每个模块的职责、线程模型、数据流、
+> 协议细节与扩展方式。代码注释较少的地方，本文是补充说明书。
+
+## 1. 总览
+
+```
+              ┌──────────────────────────── 浏览器（static/ 原生 SPA）───────────────────────────┐
+              │ 总览 | 布局编辑 | 媒体库 | 页面轮播 | 设备信息 | 设置 | API        右下角：虚拟屏幕小窗 │
+              └───────────────┬───────────────────────────────┬──────────────────────────────────┘
+                     REST /api/*（JSON/PNG）              SSE /api/events（1 s 状态流）
+              ┌───────────────┴───────────────────────────────┴──────────────────────────────────┐
+              │                           server.py  (Flask + waitress, 16 threads)                 │
+              │   路由 → Service 方法；静态文件；token 鉴权；错误处理；.env 加载                        │
+              └───────────────────────────────────┬──────────────────────────────────────────────┘
+                                                  │
+   ┌──────────────────────────────────────────────┼──────────────────────────────────────────────┐
+   │                                   service.py  (Service 单例)                                  │
+   │                                                                                              │
+   │  管理线程 device-manager(1 s)     每设备 worker 线程 dev-<id>(30 ms)        每设备播放线程 play-<id> │
+   │  ├─ 扫描串口/拔出检测               ├─ 轮播判定 → 渲染当前页 → 发送           ├─ Playback.frames() 生成帧 │
+   │  ├─ 握手 → DeviceHandle             ├─ 心跳（≤2 s，防 5 s 离线）             ├─ 逐帧 send_frame         │
+   │  └─ 模拟设备(sim)                   ├─ 触摸 ADC 轮询 + 单击/双击/长按状态机    └─ 结束→回看板页           │
+   │                                     └─ 失败 → 关闭串口 → 管理线程重连                        │
+   │                                                                                              │
+   │  Store(JSON)   MetricsCollector(1 Hz)   MediaLibrary/Playback   gear: flash job 线程           │
+   └───────────────┬─────────────────────────────┬──────────────────────────────────────┬────────┘
+                   │                             │                                      │
+             data/ 目录                     psutil + hwmon                           device.py
+     layouts/ *.json · media/ · state.json   进程/磁盘/网络/温度/进程榜            MSU2Device / SimulatedDevice
+                                                                                        │
+                                                                          /dev/ttyACM* (USB CDC-ACM 6 字节包)
+```
+
+## 2. 模块职责
+
+| 文件 | 职责 | 关键对象/函数 |
+|---|---|---|
+| `protocol.py` | MSN v1 协议纯逻辑（无 I/O）：6 字节包构造、RGB565 转换、帧压缩编码、**FrameDecoder**（把发出去的字节流还原成像素，用于模拟屏与单测）、SFR TLV 解析、Flash 常量/分区 | `cmd_*`、`encode_frame`、`FrameDecoder`、`parse_sfr_table`、`FLASH_PARTITIONS` |
+| `device.py` | 串口设备封装：端口发现、打开+握手、SFR 信息读取、ADC、Flash 读写、帧发送；`SimulatedDevice` 无硬件仿真 | `list_serial_ports`、`candidate_ports`、`MSU2Device`、`SimulatedDevice` |
+| `metrics.py` | 主机指标采集线程（1 Hz）：CPU 总/每核/频率/Load、内存/Swap、磁盘使用与 IO、网络速率、温度/传感器、电池、进程 Top CPU/内存、uptime、农历、可选 ping/天气/媒体播放信息；维护 `history` 环形队列 | `MetricsCollector.sample/snapshot/history_for` |
+| `renderer.py` | 把 `layout + metrics` 画成 PIL 图像：字体查找（Noto CJK / 文泉驿 / DejaVu）、12 种组件渲染、模板变量、颜色/对齐、RGB565 量化、设备变换（旋转/镜像/亮度/防烧屏） | `Renderer.render`、`preview_image`、`transform_for_device`、`template_context` |
+| `defaults.py` | 内置布局（横/竖总览、进程榜、磁盘网络、时钟、IP 二维码、主机信息、跑马灯、天气、仪表盘）、默认页面与设置 | `SEED_LAYOUTS`、`SEED_PAGES`、`TEMPLATES` |
+| `layouts.py` | 持久化：`data/layouts/*.json`、`data/state.json`；校验与清理非法布局；原子写盘（临时文件 + `os.replace`） | `Store`、`validate_layout`、`validate_widget` |
+| `media.py` | 媒体库：上传/探测（PIL/ffprobe）/缩略图；`Playback` 帧生成器（图片/GIF/视频 ffmpeg/幻灯片） | `MediaLibrary`、`Playback.frames()` |
+| `service.py` | 业务编排：设备管理器、worker、轮播、播放线程、触摸状态机、离线烧录任务、预览 PNG、状态快照 | `Service`、`DeviceHandle` |
+| `server.py` | HTTP 层：所有 `/api/*` 路由、静态文件、可选 token、SSE、`waitress.serve`、`main()` 参数与 `.env` | `create_app`、`main`、`load_env_file` |
+| `static/` | 前端：单页应用（无构建、无 CDN）；布局编辑器拖拽/缩放/属性面板/撤销重做；虚拟屏幕小窗 | `index.html`、`app.js`、`style.css` |
+
+## 3. 线程模型与并发
+
+| 线程 | 数量 | 周期 | 做什么 |
+|---|---|---|---|
+| `metrics` | 1 | 1.0 s | `MetricsCollector.sample()`；Web `/api/metrics` 直接读快照 |
+| `device-manager` | 1 | 1.0 s + 手动触发 | 扫描候选串口 → `MSU2Device.open()` 握手 → 创建 `DeviceHandle` + worker；检测拔出/断开并清理；sim 模式下创建模拟设备 |
+| `dev-<id>` | 每设备 1 | 30 ms 循环 | 轮播判定、按 `refresh_interval` 渲染/发送当前页、2 s 心跳、80 ms ADC 触摸轮询、单击 0.65 s 定时器 |
+| `play-<id>` | 每设备 0/1 | 帧率驱动 | 消费 `Playback.frames()`，变换/压暗/编码后 `send_frame`；暂停时 sleep；结束清空 playback 并 `dirty.set()` |
+| `flash-<id>` | 每设备 0/1 | 任务 | 擦除 → 逐页写入 → 更新进度（`handle.flash_job`） |
+| waitress | 16 | 请求驱动 | Web 请求（预览渲染、布局 CRUD 等） |
+
+**并发要点**
+
+- `MSU2Device.lock`（RLock）保护每一次串口事务（写命令 + 读 ACK），所以 worker 心跳、播放线程发帧、
+  API 切页/翻转/读 SFR 不会交错。`send_frame` 整个「`LCD_ADD` → 读 ACK → 写帧数据」在锁内。
+- `Service.devices_lock` 保护设备字典；`DeviceHandle.alive` 控制线程退出；`handle.dirty`（Event）
+  表示「立刻重绘一次」。
+- `_stop_playback` 会把 `handle.playback = None` 并 `pb.close()`（终止 ffmpeg 进程），播放线程
+  下一帧检查 `h.playback is not pb` 自行退出，不阻塞调用方。
+- 所有跨线程共享的状态都是普通 dict / PIL Image 引用替换（`h.last_image = ...`），不做原地修改。
+
+## 4. 设备接入状态机
+
+```
+扫描(1 s) ──► 候选端口排序：VID 1a86+PID fe0c > VID 1a86 > /dev/ttyACM* > /dev/ttyUSB* > 固定端口
+   │
+   ├─ serial.Serial(port, 115200, timeout=0.2)
+   ├─ 读 MSN 横幅 \x00MSNvv（3 s 内；设备离线时每 ~100 ms 广播）
+   ├─ 发 \x00MSNCN，等 6 字节回显
+   ├─ 读 SFR 表（0x0100 起 128 字节 TLV）：Lcd_X/Lcd_Y/Flash_Info/MSN_UID/MSN_Status
+   ├─ 读每个变量的值 → info{msn_version,lcd_width,lcd_height,flash_id,flash_name,uid,status}
+   ├─ 读 3 次 ADC(9) 校准触摸阈值 = 中位值 - 200
+   └─ DeviceHandle(id=UID 前 12 位或端口名) → 应用设备设置(LCD_State 方向) → 启动 worker
+
+worker 循环 ──► 异常/断开 → device.close() → alive=False → 管理线程 1 s 内清理 → 重新扫描（重插自动恢复）
+```
+
+**为什么需要心跳**：设备约 5 秒收不到任何主机数据就回到离线模式（重新广播 MSN 横幅，屏幕由固件
+接管离线画面）。worker 在 `time.monotonic() - dev.last_tx >= 2.0` 时发一次 `SFR 读` 保活。
+
+**帧发送**（`Service._render_and_push`）：
+
+1. 取当前设备设置 + 当前页布局（`store.get_device_settings` / `get_layout`）
+2. `RENDERER.render(layout, metrics.snapshot(), media_lookup)` → PIL 160×80（或 80×160）
+3. `_finalize`：横竖屏旋转（竖屏 80×160 → 顺时针/逆时针 90°）→ 镜像 → 亮度 → 防烧屏偏移 →
+   `rgb888_to_rgb565`；同时保存「屏幕实际显示」预览图（若 `flip=1` 再旋转 180° 模拟硬件翻转）
+4. 指纹（SHA1）相同且非 dirty → 跳过发送（省带宽）
+5. `device.send_frame(rgb565)`：`encode_frame` → 写 `LCD_ADD(0,0,160,80)` → 读 ACK → 写整段压缩帧
+
+**帧压缩**（`protocol.encode_frame`）：每 128 像素（256 字节 = 64 个 32 位字，每个字 2 个 RGB565 像素）为一块：
+选出现最多的「像素对」作为背景 → `02 04 bg4` 把 64 字缓冲填成背景 → 只对不同的字发 `04 ii word4`
+→ `02 03 08 01 00 00` 提交。文字/UI 类画面 2–3 KB，最坏噪声画面约 39 KB。
+
+## 5. 组件库与布局 Schema
+
+布局：
+
+```json
+{ "id": "overview", "name": "主机总览", "width": 160, "height": 80,
+  "background": "#000000", "widgets": [ /* 组件列表，后画的覆盖先画的 */ ] }
+```
+
+公共字段：`id`、`type`、`x`、`y`、`w`、`h`（越界会被 `validate_layout` 自动收敛并去重 id）。
+
+| type | 专属字段（粗体为必填） | 说明 |
+|---|---|---|
+| `metric` | **metric**、label、color、label_color、font_size、show_label、show_value、show_bar、show_cores、secondary、secondary_label、secondary_color、format | 指标卡：左标签 + 右数值 + 底部进度条；`show_cores` 画 CPU 每核迷你条；`secondary` 可内联副指标（如 MEM 行里的 SWP） |
+| `text` | **text**（模板）、color、font_size、align、valign、family、bold | 模板变量：`{hostname}` `{ip}` `{time}` `{time:%H:%M}` `{date}` `{weekday}` `{lunar}` `{cpu:.0f}%` `{net_down_h}` `{uptime_h}` `{weather_desc}` … |
+| `clock` | format、color、font_size、align、family、bold | strftime 格式时钟 |
+| `process` | sort(cpu/mem)、top_n、font_size、header、header_text、accent_color、color | 进程榜（窄于 110 px 自动省略 RSS） |
+| `sparkline` | **metric**、color、fill、points | 历史趋势折线（数据来自 metrics.history） |
+| `bar` | **metric**、label、color、show_value | 进度条 |
+| `gauge` | **metric**、label、color、font_size | 270° 圆弧仪表 |
+| `list` | source(disks/sensors)、top_n、font_size、header、accent_color | 挂载点/传感器列表 |
+| `marquee` | **text**、color、font_size、speed | 跑马灯（按时间计算偏移） |
+| `qr` | **text**（模板）、color、bgcolor | 二维码（qrcode 库，点阵缩放） |
+| `image` | **media_id**、fit | 从媒体库取静态图 |
+| `rect` | color、radius | 纯色块/圆角背景 |
+
+指标 key（`METRIC_OPTIONS`）：`cpu, mem, swap, disk, temp, net_down, net_up, disk_read, disk_write,
+load1, cpu_freq, battery, ping, uptime, processes`。格式化规则在 `renderer.format_metric`。
+
+**添加新组件**：① `renderer.py` 的 `Renderer._draw_widget` 分发 → 新增 `_draw_xxx`；② `layouts.WIDGET_TYPES`
+加入类型名；③ `defaults.py` 加模板（可选）；④ `static/app.js` 的 `PALETTE / WIDGET_NAMES / defaultWidget /
+fieldDefs` 补上 UI。⑤ `tests/test_renderer.py` 补渲染测试。
+
+**添加新指标**：① `metrics.py` 的 `sample()` 计算并写入 dict（若需要曲线，加入 `hist_keys`）；
+② `renderer.format_metric / METRIC_LABELS / METRIC_OPTIONS`；③ 前端 `METRIC_OPTIONS`；④ 测试。
+
+## 6. HTTP API
+
+所有接口返回 JSON（除图片/SSE）。设置 `web_token` 后需带 `X-API-Token` 或 `?token=`（`/api/health` 与静态文件除外）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | `{ok,name,version,time,uptime,sim}` |
+| GET | `/api/state` | `{app, devices[], pages[], layouts[], settings, media[], touch_actions}` |
+| GET | `/api/metrics` | 指标快照 + `history{key:[...]}` |
+| GET | `/api/devices` / `/api/devices/<id>` | 设备列表 / 详情（含 `sfr`） |
+| POST | `/api/devices/scan` | 立即扫描串口 |
+| POST | `/api/devices/<id>/reconnect` | 断开并重连该设备 |
+| POST | `/api/devices/<id>/settings` | 更新 `flip/orientation/mirror_h/mirror_v/brightness/touch/active_page` |
+| POST | `/api/devices/<id>/page` | `{page_id}` 或 `{step:±1}` 切页（停止播放） |
+| POST | `/api/devices/<id>/clear` | 清屏（填黑） |
+| POST | `/api/devices/<id>/play` | `{media_id, fit, loop, fps}` 或 `{kind:"slideshow", media_ids, interval, fit, loop}` |
+| POST | `/api/devices/<id>/playback` | `{action: pause|resume|stop|toggle}` |
+| GET | `/api/devices/<id>/preview.png?scale=4` | 当前实际发送帧（含翻转/亮度模拟） |
+| GET | `/api/devices/<id>/simulated.png?scale=3&flip=&orientation=&mirror_h=&mirror_v=&brightness=&layout=` | 按当前/覆盖设置渲染「面板最终显示」 |
+| GET | `/api/devices/<id>/sfr` | SFR 变量表 + 值 |
+| GET | `/api/devices/<id>/flash` | Flash 分区 + 离线目录（读 0x0FFE00） |
+| POST | `/api/devices/<id>/flash/slot` | `{slot:"offline_still"|"anim", media_id}` 启动烧录任务（异步，进度在 state.devices[].flash_job） |
+| GET/PUT/DELETE | `/api/layouts[/<id>]` | 布局列表/读取/保存/删除 |
+| POST | `/api/layouts/<id>/duplicate` | `{name}` 复制 |
+| GET | `/api/layouts/<id>/preview.png?scale=4` | 已保存布局的实时预览 |
+| POST | `/api/preview?scale=4` | `{layout}` → 实时数据渲染 PNG（编辑器用） |
+| POST | `/api/simulated?scale=3` | `{layout, device_id, flip, orientation, mirror_h, mirror_v, brightness}` → 最终显示模拟 PNG（编辑器虚拟屏用） |
+| GET | `/api/templates` | 内置模板列表 |
+| GET/POST/PUT/DELETE | `/api/pages[/<id>]`、`/api/pages/reorder` | 页面 CRUD 与排序 |
+| GET/POST | `/api/settings` | 全局设置 |
+| GET/POST/DELETE | `/api/media[/<id>][/thumb|/file]` | 媒体上传/列表/缩略图/删除 |
+| POST | `/api/sim/touch` | 模拟触摸 `{gesture: click|long|double}`（仅模拟屏） |
+| GET | `/api/logs?lines=200` | 日志尾部 |
+| GET | `/api/events` | SSE：每秒推 设备状态/播放/flash 进度 |
+
+## 7. 媒体播放管线
+
+```
+GET /api/media/<id>/thumb ──► 图片：PIL fit 160×80；视频：ffmpeg -ss 0.5 抽 1 帧
+POST /api/devices/<id>/play
+   └─ Service.play() → 停止旧播放 → 依据设备 orientation 决定画布 (160×80 或 80×160)
+      → media.Playback(library, req, canvas_size) → 启动 play-<id> 线程
+         frames() 生成器：
+           image     : 加载一次 → 每个 interval 重复 yield（发送端按指纹去重）
+           gif       : PIL 逐帧 seek → fit，按帧 duration yield（循环）
+           video     : ffmpeg -i <file> -vf "fps=N,scale=...[,crop/pad]" -f rawvideo -pix_fmt rgb24 -
+                       每帧 W*H*3 字节 → Image.frombytes → yield (帧, 1/fps)
+           slideshow : 遍历 media_ids，图片停留 interval，GIF 播完一轮后切下一项
+         worker：paused 检查 → _finalize（旋转/镜像/亮度/防烧屏/RGB565）→ 指纹去重 → send_frame
+                 → interruptible sleep(delay)
+         结束/出错：清除 playback → dirty.set() → 看板 worker 自动恢复当前页
+```
+
+- 视频解码在独立 ffmpeg 子进程，停止时 `terminate()`（必要时 `kill()`）。
+- 帧率上限 1–30 fps（默认 12）；实际吞吐受 USB 与设备渲染限制，见 `docs/testing.md` 的实测数据。
+- 离线槽位：`offline_still` = 图片 fit 160×80 → RGB565 big-endian 25 600 B → 擦页 3826 起 100 页 →
+  逐页（64 × `04 ii word` + `03 03 page 01`）；`anim` = 抽取 36 帧 → 页 0 起每帧 100 页，共 3600 页。
+
+## 8. 触摸按键状态机
+
+worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
+
+```
+按下:  touch_down=True; press_start=now; long_fired=False
+       若存在 pending_click 且 now - pending_at < 0.7 s → 立刻触发 "double"（清 pending）
+       否则记录 pending_click_at=now
+按住:  now - press_start > 0.5 s 且未触发过长按 → 触发 "long"（清 pending）
+松开:  touch_down=False（单击不立即触发，等待双击窗口）
+循环:  pending_click 且已松开且 now - pending_at ≥ 0.65 s → 触发 "click"
+动作:  ds.touch[gesture] ∈ next_page / prev_page / flip / toggle_play / stop_playback / clear / none
+```
+
+## 9. 持久化格式（`data/state.json`）
+
+```json
+{
+  "settings": {"refresh_interval":1.0,"rotation_enabled":true,"rotation_interval":5.0,
+               "brightness":100,"anti_burn":false,"ping_host":"","weather_city":"",
+               "web_token":"","portrait_rotate":"cw"},
+  "pages": [{"id":"overview","name":"主机总览","layout":"overview","duration":5,"enabled":true}],
+  "device_settings": {"<device-id>": {"flip":0,"orientation":"landscape","mirror_h":false,
+                       "mirror_v":false,"brightness":100,"active_page":"overview",
+                       "touch":{"click":"next_page","double":"prev_page","long":"flip"}}},
+  "media": [{"id":"...","name":"a.png","type":"image","file":"....png","size":123,"created":0}]
+}
+```
+
+写入使用 `tempfile.mkstemp` + `os.replace` 原子替换；启动时对缺失字段用默认值补齐（向前兼容）。
+
+## 10. 多架构与依赖
+
+- 纯 Python：Flask、waitress、Pillow、psutil、pyserial、numpy、qrcode、lunardate（都有 x86_64/aarch64/armv7 wheel 或纯 Python）。
+- ffmpeg 是外部可选二进制（视频播放/视频缩略图/视频离线槽位需要）。
+- systemd 单元由 `deploy/install.sh` 生成，使用**绝对路径**（`WorkingDirectory` / `ExecStart` / `.env`）。
+- 服务默认以 root 运行以直接访问 `/dev/ttyACM*`；非 root 需加入 `dialout`/`uucp` 组或写 udev 规则。
+
+## 11. 测试策略
+
+- `tests/test_protocol.py`：包格式、帧编解码往返（随机/稀疏/稠密/残块）、SFR 解析。
+- `tests/test_renderer.py`：布局校验、所有内置模板渲染、模板变量、RGB565 量化、旋转/镜像/亮度。
+- `tests/test_api.py`：模拟屏 + Flask test client 跑完整 API 流程（布局、页面、媒体、播放、触摸、烧录、鉴权、SSE）。
+- `tests/e2e_web.js`：Playwright + Chrome 打开真实页面，逐页逐按钮验证 UI 与后端联动、无 console error、截图。
+- `tests/test_real_device.py`：真机（`/dev/ttyACM0`）只读测试 + 小帧发送 + 方向翻转恢复；无设备自动跳过。
+- 手工/脚本真机 E2E：通过运行中的服务（8095）切换页面、播放媒体、模拟预览、设置翻转等（见 `docs/testing.md`）。

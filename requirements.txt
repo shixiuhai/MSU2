@@ -1,4 +1,14 @@
+# Runtime dependencies for MSU2 Web Console (also declared in pyproject.toml).
+# Required: Flask>=3.0, waitress>=3.0, Pillow>=10.0, psutil>=5.9, pyserial>=3.5,
+#           numpy>=1.24, qrcode>=7.0, lunardate>=0.3
+# Optional: ffmpeg / ffprobe binaries for video playback & video thumbnails.
+# Legacy standalone scripts (MSU2_LINUX.py / MSU2-LINUX-1.py) only need:
 psutil>=5.8.0
 pyserial>=3.5
 Pillow>=8.3.0
 numpy>=1.21.0
+# Web console:
+Flask>=3.0
+waitress>=3.0
+qrcode>=7.0
+lunardate>=0.3

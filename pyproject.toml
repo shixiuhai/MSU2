@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msu2-web"
+version = "2.0.0"
+description = "Web console for MSU2 / MSU2_MINI USB screens: layouts, media and system dashboard"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "Flask>=3.0",
+    "waitress>=3.0",
+    "Pillow>=10.0",
+    "psutil>=5.9",
+    "pyserial>=3.5",
+    "numpy>=1.24",
+    "qrcode>=7.0",
+    "lunardate>=0.3",
+]
+
+[project.scripts]
+msu2-web = "msu2_web.server:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+msu2_web = ["static/*"]

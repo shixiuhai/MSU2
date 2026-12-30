@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# runtime data (layouts / media / state / logs)
+/data/
+*.log
+
+# local env
+.env
+.DS_Store

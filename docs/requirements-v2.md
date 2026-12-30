@@ -1,4 +1,7 @@
-# MSU2 重构 v2 需求草案（Web 管理平台，待确认）
+# MSU2 重构 v2 需求草案（Web 管理平台）
+
+> **状态（2026-12-31）：已实现并测试通过（v2.0.0）。** 实现说明见 `README.md`、
+> `docs/architecture.md`、`docs/testing.md`。下文保留最初的规划原文。
 
 > 日期：2026-12-31　状态：**待老板确认**（确认后按 P0 → P1 → P2 实施并真机调试）
 > 参考调研：`docs/research-comparable-screens.md`
