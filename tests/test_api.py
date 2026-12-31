@@ -1,6 +1,7 @@
 """API + service integration tests with the simulated device (no hardware)."""
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -8,11 +9,14 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 
 from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
+from msu2_web import defaults as D
+from msu2_web.layouts import Store, atomic_write_json
 from msu2_web.server import create_app
 from msu2_web.service import Service
 
@@ -82,20 +86,25 @@ class ApiTests(unittest.TestCase):
     def test_01_health_state_templates(self):
         h = self.c.get("/api/health").get_json()
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "2.1.0")
+        self.assertEqual(h["version"], "2.3.0")
         st = self.c.get("/api/state").get_json()
         self.assertTrue(st["app"]["sim"])
         dev = st["devices"][0]
         self.assertEqual(dev["id"], "sim")
         self.assertEqual(dev["info"]["lcd_width"], 160)
         self.assertEqual(dev["info"]["lcd_height"], 80)
-        self.assertEqual([p["id"] for p in st["pages"]],
+        self.assertEqual([p["id"] for p in st["pages"]], [p["id"] for p in D.SEED_PAGES])
+        self.assertEqual([p["id"] for p in st["pages"][:4]],
                          ["overview", "process-cpu", "process-mem", "disk-net"])
-        self.assertGreaterEqual(len(st["layouts"]), 7)
+        self.assertGreaterEqual(len(st["pages"]), 12)
+        self.assertGreaterEqual(len(st["layouts"]), len(D.SEED_LAYOUTS))
         tr = self.c.get("/api/templates").get_json()
-        self.assertGreaterEqual(len(tr["templates"]), 35)
+        self.assertGreaterEqual(len(tr["templates"]), 50)
         self.assertIn("监控", tr["categories"])
         self.assertEqual({t["category"] for t in tr["templates"]}, set(tr["categories"]))
+        land = [t for t in tr["templates"] if t["width"] == 160]
+        port = [t for t in tr["templates"] if t["width"] == 80]
+        self.assertEqual(len(land), len(port), "landscape/portrait template parity")
         m = self.c.get("/api/metrics").get_json()
         self.assertIn("cpu", m)
         self.assertIn("top_cpu", m)
@@ -492,6 +501,337 @@ class ApiTests(unittest.TestCase):
         # cleanup conflict-restored layout
         self.c.delete("/api/layouts/" + restored2["id"])
         self.c.post("/api/trash/empty")
+
+
+    def test_18_playlists_playback_skip_and_rotation_resume(self):
+        png = make_png()
+        r = self.c.post("/api/media", data={"file": (io.BytesIO(png), "pl-a.png")},
+                        content_type="multipart/form-data")
+        img_id = r.get_json()["media"]["id"]
+        r = self.c.post("/api/media", data={"file": (io.BytesIO(make_gif()), "pl-b.gif")},
+                        content_type="multipart/form-data")
+        gif_id = r.get_json()["media"]["id"]
+        vid_id = None
+        if shutil.which("ffmpeg"):
+            path = os.path.join(self.tmp, "pl-v.mp4")
+            make_video(path, seconds=1.0, fps=10)
+            with open(path, "rb") as f:
+                data = f.read()
+            r = self.c.post("/api/media", data={"file": (io.BytesIO(data), "pl-c.mp4")},
+                            content_type="multipart/form-data")
+            vid_id = r.get_json()["media"]["id"]
+        ids = [img_id, gif_id] + ([vid_id] if vid_id else [])
+        # playlist CRUD + dedupe preserving order
+        r = self.c.post("/api/playlists", json={"name": "测试列表", "media_ids": ids + [img_id],
+                                                "interval": 0.4, "loop": True, "fit": "contain"})
+        self.assertEqual(r.status_code, 200)
+        pl = r.get_json()["playlist"]
+        pid = pl["id"]
+        self.assertEqual(pl["media_ids"], ids)
+        self.assertAlmostEqual(pl["interval"], 0.4)
+        self.assertTrue(any(p["id"] == pid for p in self.c.get("/api/playlists").get_json()["playlists"]))
+        r = self.c.put(f"/api/playlists/{pid}", json={"name": "测试列表2"})
+        self.assertEqual(r.get_json()["playlist"]["name"], "测试列表2")
+        # play playlist (mixed image/gif/video)
+        self.c.post("/api/settings", json={"rotation_enabled": False})
+        self.c.post("/api/devices/sim/page", json={"page_id": "overview"})
+        r = self.c.post("/api/devices/sim/play", json={"playlist_id": pid})
+        self.assertEqual(r.status_code, 200)
+        pb = r.get_json()["playback"]
+        self.assertTrue(pb["active"])
+        self.assertEqual(pb["kind"], "slideshow")
+        self.assertEqual(pb["playlist_id"], pid)
+        self.assertEqual(pb["total"], len(ids))
+        self.assertTrue(pb["can_skip"])
+        self.assertTrue(wait_until(lambda: (self._dev().get("playback") or {}).get("frames", 0) >= 1, 6))
+        # next / prev
+        before_idx = self._dev()["playback"]["index"]
+        r = self.c.post("/api/devices/sim/playback", json={"action": "next"})
+        self.assertEqual(r.get_json()["playback"]["index"], (before_idx + 1) % len(ids))
+        r = self.c.post("/api/devices/sim/playback", json={"action": "prev"})
+        self.assertEqual(r.get_json()["playback"]["index"], before_idx)
+        # pause / resume
+        r = self.c.post("/api/devices/sim/playback", json={"action": "pause"})
+        self.assertTrue(r.get_json()["playback"]["paused"])
+        r = self.c.post("/api/devices/sim/playback", json={"action": "resume"})
+        self.assertFalse(r.get_json()["playback"]["paused"])
+        # touch action next_media skips to the next item
+        self.c.post("/api/devices/sim/settings", json={"touch": {"click": "next_media"}})
+        cur_idx = self._dev()["playback"]["index"]
+        self.c.post("/api/sim/touch", json={"gesture": "click"})
+        self.assertTrue(wait_until(lambda: self._dev()["playback"]["index"] != cur_idx, 5))
+        # stop playback -> dashboard frames resume
+        r = self.c.post("/api/devices/sim/playback", json={"action": "stop"})
+        self.assertFalse(r.get_json()["playback"]["active"])
+        self.assertTrue(wait_until(lambda: not (self._dev().get("playback") or {}).get("active"), 3))
+        frames = self._dev()["stats"]["frames"]
+        self.assertTrue(wait_until(lambda: self._dev()["stats"]["frames"] > frames, 6))
+        # rotation resumes cleanly after playback stop
+        self.c.put("/api/pages/overview", json={"duration": 0.5})
+        self.c.put("/api/pages/process-cpu", json={"duration": 0.5})
+        self.c.post("/api/settings", json={"rotation_enabled": True, "rotation_interval": 0.5})
+        self.c.post("/api/devices/sim/page", json={"page_id": "overview"})
+        self.assertTrue(wait_until(lambda: self._dev()["settings"]["active_page"] != "overview", 8),
+                        "rotation should advance pages")
+        cur_page = self._dev()["settings"]["active_page"]
+        self.c.post("/api/devices/sim/play", json={"media_id": img_id, "loop": True, "interval": 0.5})
+        time.sleep(1.2)
+        self.assertEqual(self._dev()["settings"]["active_page"], cur_page, "no rotation while playing")
+        self.c.post("/api/devices/sim/playback", json={"action": "stop"})
+        time.sleep(0.15)
+        self.assertEqual(self._dev()["settings"]["active_page"], cur_page,
+                         "stop resets page timer (current page keeps its full duration)")
+        self.assertTrue(wait_until(lambda: self._dev()["settings"]["active_page"] != cur_page, 8),
+                        "rotation resumes after playback stop")
+        # restore page durations / rotation / touch
+        self.c.put("/api/pages/overview", json={"duration": 5})
+        self.c.put("/api/pages/process-cpu", json={"duration": 5})
+        self.c.post("/api/settings", json={"rotation_enabled": False, "rotation_interval": 5.0})
+        self.c.post("/api/devices/sim/settings",
+                    json={"touch": {"click": "toggle_rotation", "double": "prev_page", "long": "flip"}})
+        self.c.post("/api/sim/touch", json={"gesture": "click"})
+        self.assertTrue(wait_until(
+            lambda: self.c.get("/api/settings").get_json()["settings"]["rotation_enabled"] is True, 5))
+        self.c.post("/api/settings", json={"rotation_enabled": False})
+        self.c.post("/api/devices/sim/settings",
+                    json={"touch": {"click": "next_page", "double": "prev_page", "long": "flip"}})
+        self.c.post("/api/devices/sim/page", json={"page_id": "overview"})
+        # deleting media strips it from playlists
+        self.c.delete(f"/api/media/{gif_id}")
+        pl2 = self.c.get(f"/api/playlists/{pid}").get_json()["playlist"]
+        self.assertNotIn(gif_id, pl2["media_ids"])
+        # delete playlist; media untouched
+        self.assertTrue(self.c.delete(f"/api/playlists/{pid}").get_json()["ok"])
+        self.assertEqual(self.c.get(f"/api/playlists/{pid}").status_code, 404)
+        for mid in (img_id, vid_id):
+            if mid:
+                self.c.delete(f"/api/media/{mid}")
+
+    def test_19_streaming_upload_limit_and_long_video(self):
+        from msu2_web import media as md
+        # streaming upload enforces max_bytes while reading chunks (no full-memory read)
+        buf = io.BytesIO(b"x" * (1024 * 1024 + 10))
+        with self.assertRaises(md.MediaError):
+            self.svc.library.save_upload_stream("too-big.png", buf, max_bytes=1024 * 1024)
+        self.assertFalse(any(m["name"] == "too-big.png"
+                             for m in self.c.get("/api/media").get_json()["media"]))
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        # a 32 s video is accepted, reports duration and streams without preloading
+        path = os.path.join(self.tmp, "long32.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc=size=160x80:rate=5:duration=32",
+                        "-pix_fmt", "yuv420p", path], check=True)
+        with open(path, "rb") as f:
+            data = f.read()
+        r = self.c.post("/api/media", data={"file": (io.BytesIO(data), "long-32s.mp4")},
+                        content_type="multipart/form-data")
+        entry = r.get_json()["media"]
+        self.assertEqual(entry["type"], "video")
+        self.assertGreaterEqual(entry["duration"], 30.0)
+        mid = entry["id"]
+        r = self.c.post("/api/devices/sim/play", json={"media_id": mid, "loop": True, "fps": 5})
+        pb = r.get_json()["playback"]
+        self.assertTrue(pb["active"])
+        self.assertGreaterEqual(pb["duration"], 30.0)
+        self.assertFalse(pb["can_skip"])
+        self.assertTrue(wait_until(lambda: (self._dev().get("playback") or {}).get("frames", 0) >= 2, 8))
+        self.assertIsNotNone(self._dev()["playback"]["position"])
+        self.c.post("/api/devices/sim/playback", json={"action": "stop"})
+        self.assertTrue(wait_until(lambda: not (self._dev().get("playback") or {}).get("active"), 3))
+        self.c.delete(f"/api/media/{mid}")
+
+
+    def test_20_weather_search_refresh_and_ping_config(self):
+        from unittest import mock
+        from urllib.parse import unquote
+        from msu2_web import metrics as M
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode()
+            def read(self):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(url, timeout=5):
+            if "geocoding-api" in url:
+                if "上海" in unquote(str(url)):
+                    return FakeResp({"results": [{
+                        "name": "上海", "admin1": "上海市", "country": "中国",
+                        "latitude": 31.22, "longitude": 121.46, "timezone": "Asia/Shanghai"}]})
+                return FakeResp({"results": []})
+            if "api.open-meteo.com" in url:
+                return FakeResp({
+                    "current": {"temperature_2m": 12.5, "apparent_temperature": 11.0,
+                                "weather_code": 2, "relative_humidity_2m": 64},
+                    "daily": {"temperature_2m_max": [15.0], "temperature_2m_min": [8.0]}})
+            raise AssertionError(url)
+
+        with mock.patch.object(M.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r = self.c.get("/api/weather/search?q=" + urllib.parse.quote("上海"))
+            self.assertEqual(r.status_code, 200)
+            res = r.get_json()["results"]
+            self.assertEqual(res[0]["name"], "上海")
+            self.assertEqual(res[0]["lat"], 31.22)
+            r = self.c.get("/api/weather/search?q=" + urllib.parse.quote("不存在城市"))
+            self.assertEqual(r.get_json()["results"], [])
+            # refresh saves city and returns parsed live weather
+            r = self.c.post("/api/weather/refresh", json={"city": "上海"})
+            self.assertEqual(r.status_code, 200)
+            st = r.get_json()
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["weather"])
+            self.assertEqual(st["weather"]["city"], "上海")
+            self.assertEqual(st["weather"]["temp"], 12.5)
+            self.assertEqual(st["weather"]["desc"], "多云")
+            self.assertEqual(st["weather"]["humidity"], 64)
+            self.assertEqual(self.c.get("/api/settings").get_json()["settings"]["weather_city"], "上海")
+            m = self.c.get("/api/metrics").get_json()
+            self.assertEqual(m["weather"]["city"], "上海")
+            self.assertEqual(self.c.get("/api/weather").get_json()["weather"]["city"], "上海")
+            pv = self.c.get("/api/templates/tpl-weather/preview.png?scale=2")
+            self.assertEqual(pv.status_code, 200)
+            self.assertEqual(Image.open(io.BytesIO(pv.data)).size, (320, 160))
+            # failure path: unknown city records error without fake data
+            r = self.c.post("/api/weather/refresh", json={"city": "不存在城市"})
+            st = r.get_json()
+            self.assertFalse(st["ok"])
+            self.assertIsNone(st["weather"])
+            self.assertTrue(st["error"])
+            # clear city
+            r = self.c.post("/api/weather/refresh", json={"city": ""})
+            self.assertEqual(r.get_json()["city"], "")
+            self.assertIsNone(r.get_json()["weather"])
+            self.assertEqual(self.c.get("/api/settings").get_json()["settings"]["weather_city"], "")
+        with mock.patch.object(M.MetricsCollector, "_ping", return_value=12.3):
+            r = self.c.post("/api/ping/test", json={"host": "223.5.5.5"})
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.get_json()["ok"])
+            self.assertEqual(r.get_json()["ms"], 12.3)
+            self.assertEqual(self.c.get("/api/settings").get_json()["settings"]["ping_host"], "223.5.5.5")
+        self.assertEqual(self.c.post("/api/ping/test", json={"host": ""}).status_code, 400)
+        # restore ping host
+        self.c.post("/api/settings", json={"ping_host": ""})
+
+
+    def test_21_pin_page_turns_off_rotation_and_resume(self):
+        orig = self.c.get("/api/settings").get_json()["settings"]
+        self.c.put("/api/pages/overview", json={"duration": 0.5})
+        self.c.put("/api/pages/process-cpu", json={"duration": 0.5})
+        self.c.post("/api/settings", json={"rotation_enabled": True, "rotation_interval": 0.5})
+        self.c.post("/api/devices/sim/page", json={"page_id": "overview"})
+        self.assertTrue(wait_until(lambda: self._dev()["settings"]["active_page"] != "overview", 8),
+                        "rotation should advance before pinning")
+        # pin overview via API: rotation off, target device switched to that page
+        r = self.c.post("/api/pages/overview/pin", json={"device_id": "sim"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["pinned_page"], "overview")
+        st = self.c.get("/api/state").get_json()
+        self.assertFalse(st["settings"]["rotation_enabled"])
+        self.assertEqual(st["settings"]["pinned_page"], "overview")
+        self.assertEqual(self._dev()["settings"]["active_page"], "overview")
+        frames = self._dev()["stats"]["frames"]
+        self.assertTrue(wait_until(lambda: self._dev()["stats"]["frames"] > frames, 6))
+        time.sleep(1.2)
+        self.assertEqual(self._dev()["settings"]["active_page"], "overview",
+                         "pinned page must not auto-rotate")
+        # unknown page is a 404
+        self.assertEqual(self.c.post("/api/pages/no-such-page/pin", json={}).status_code, 404)
+        # unpin resumes rotation
+        r = self.c.post("/api/pages/unpin", json={"device_id": "sim"})
+        self.assertEqual(r.status_code, 200)
+        st = self.c.get("/api/state").get_json()
+        self.assertTrue(st["settings"]["rotation_enabled"])
+        self.assertEqual(st["settings"]["pinned_page"], "")
+        self.assertTrue(wait_until(lambda: self._dev()["settings"]["active_page"] != "overview", 8),
+                        "rotation resumes after unpin")
+        # pin again, then re-enabling rotation via settings (topbar switch) clears the pin
+        self.c.post("/api/pages/process-cpu/pin", json={"device_id": "sim"})
+        self.assertEqual(self._dev()["settings"]["active_page"], "process-cpu")
+        self.c.post("/api/settings", json={"rotation_enabled": True})
+        st = self.c.get("/api/state").get_json()
+        self.assertEqual(st["settings"]["pinned_page"], "")
+        # deleting the pinned page clears the pin
+        pg = self.c.post("/api/pages", json={"name": "pin-del", "layout": "overview",
+                                             "duration": 5, "enabled": True}).get_json()["page"]
+        self.c.post(f"/api/pages/{pg['id']}/pin", json={"device_id": "sim"})
+        self.assertEqual(self.c.get("/api/settings").get_json()["settings"]["pinned_page"], pg["id"])
+        self.assertTrue(self.c.delete(f"/api/pages/{pg['id']}").get_json()["ok"])
+        self.assertEqual(self.c.get("/api/settings").get_json()["settings"]["pinned_page"], "")
+        # restore
+        self.c.put("/api/pages/overview", json={"duration": 5})
+        self.c.put("/api/pages/process-cpu", json={"duration": 5})
+        self.c.post("/api/settings", json={
+            "rotation_enabled": orig.get("rotation_enabled", True),
+            "rotation_interval": orig.get("rotation_interval", 5.0),
+            "pinned_page": "",
+        })
+        self.c.post("/api/devices/sim/page", json={"page_id": "overview"})
+
+
+class DefaultRotationTests(unittest.TestCase):
+    """v2.2: richer out-of-the-box page rotation + one-time migration for old data dirs."""
+
+    def test_fresh_store_has_full_default_rotation(self):
+        tmp = tempfile.mkdtemp(prefix="msu2-seed-")
+        try:
+            st = Store(tmp)
+            pages = st.list_pages()
+            self.assertEqual([p["id"] for p in pages], [p["id"] for p in D.SEED_PAGES])
+            self.assertGreaterEqual(len(pages), 12)
+            self.assertTrue(all(p["enabled"] and p["duration"] == 5 for p in pages))
+            for pg in pages:
+                self.assertIsNotNone(st.get_layout(pg["layout"]), pg["layout"])
+            self.assertEqual(st.state.get("defaults_rev"), D.DEFAULTS_REV)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_existing_install_migrates_once_without_duplicates(self):
+        tmp = tempfile.mkdtemp(prefix="msu2-migrate-")
+        try:
+            os.makedirs(os.path.join(tmp, "layouts"), exist_ok=True)
+            for lay in (D.L_OVERVIEW, D.L_PROCESS_CPU, D.L_PROCESS_MEM, D.L_DISK_NET):
+                atomic_write_json(os.path.join(tmp, "layouts", lay["id"] + ".json"), lay)
+            # a user layout/page named「主机信息 」must prevent a duplicate host-info page
+            user_lay = dict(D.L_HOST_INFO, id="layout-p6pc", name="主机信息 ")
+            atomic_write_json(os.path.join(tmp, "layouts", "layout-p6pc.json"), user_lay)
+            state = {
+                "pages": [
+                    {"id": "overview", "name": "主机总览", "layout": "overview", "duration": 5, "enabled": True},
+                    {"id": "process-cpu", "name": "进程榜 · CPU", "layout": "process-cpu", "duration": 5, "enabled": True},
+                    {"id": "process-mem", "name": "进程榜 · 内存", "layout": "process-mem", "duration": 5, "enabled": True},
+                    {"id": "disk-net", "name": "磁盘与网络", "layout": "disk-net", "duration": 5, "enabled": True},
+                    {"id": "p-ec55dc", "name": "主机信息 ", "layout": "layout-p6pc", "duration": 5, "enabled": True},
+                ],
+                "settings": {}, "device_settings": {}, "media": [],
+            }
+            atomic_write_json(os.path.join(tmp, "state.json"), state)
+            st = Store(tmp)
+            pages = st.list_pages()
+            self.assertEqual(len(pages), 12)
+            self.assertEqual([p["id"] for p in pages[:5]],
+                             ["overview", "process-cpu", "process-mem", "disk-net", "p-ec55dc"])
+            ids = [p["id"] for p in pages]
+            for new_id in ("perf-gauges", "network", "storage", "cpu-focus", "clock",
+                           "weather", "ip-qr"):
+                self.assertIn(new_id, ids)
+                self.assertIsNotNone(st.get_layout(new_id), new_id)
+            self.assertNotIn("host-info", ids)
+            self.assertEqual(sum(1 for p in pages if p["name"].strip() == "主机信息"), 1)
+            # existing user layout untouched
+            self.assertEqual(st.get_layout("layout-p6pc")["name"], "主机信息 ")
+            # second start is idempotent
+            st2 = Store(tmp)
+            self.assertEqual(len(st2.list_pages()), 12)
+            self.assertEqual(st2.state.get("defaults_rev"), D.DEFAULTS_REV)
+            # new seeded layouts are valid renderable layouts
+            self.assertEqual(st2.get_layout("perf-gauges")["width"], 160)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

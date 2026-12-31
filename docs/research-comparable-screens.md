@@ -2,7 +2,7 @@
 
 > 目的：为 MSU2 全面重构（Linux 单 Web 服务 + 布局管理 + 媒体播放）提供功能清单依据。
 > 方法：通读同类开源项目 README/源码说明（GitHub），对照官方固件更新指南与本机真机探测；
-> 性能数字来自本机 248 上 MSU2_MINI 真机实测（2026-12-31 凌晨）。
+> 性能数字来自 MSU2_MINI 真机实测（2026-12-31 凌晨）。
 
 ## 1. 我们的硬件（实测 + 官方指南 + 固件资料）
 
@@ -175,7 +175,7 @@
 ## 5. 参考来源
 
 - 官方《固件更新指南-MSU2系列可编程USB屏幕》（5shekel/msu2_mini `原版/` 内 PDF）
-- 官方增强上位机 `MSU2_MINI_MG.py`（本机 `<官方增强上位机目录>/`）
+- 官方增强上位机 `MSU2_MINI_MG.py`（随官方资料包分发）
 - https://github.com/TomTheDragon/Open-MSU2_MINI
 - https://github.com/duma520/MSU2_MINI_V3_Rust
 - https://github.com/5shekel/msu2_mini

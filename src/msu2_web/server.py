@@ -28,7 +28,7 @@ def _json_error(message: str, status: int = 400):
 
 def create_app(service: Service) -> Flask:
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
-    app.config["MAX_CONTENT_LENGTH"] = md.MAX_UPLOAD
+    app.config["MAX_CONTENT_LENGTH"] = md.max_upload_bytes()
     app.config["JSON_AS_ASCII"] = False
     app.config["SERVICE"] = service
     app.json.ensure_ascii = False
@@ -463,6 +463,18 @@ def create_app(service: Service) -> Flask:
         pages = service.store.reorder_pages([str(x) for x in (body.get("ids") or [])])
         return jsonify({"ok": True, "pages": pages})
 
+    @app.post("/api/pages/<pid>/pin")
+    @api
+    def pages_pin(pid):
+        body = request.get_json(silent=True) or {}
+        return jsonify({"ok": True, **service.pin_page(pid, body.get("device_id"))})
+
+    @app.post("/api/pages/unpin")
+    @api
+    def pages_unpin():
+        body = request.get_json(silent=True) or {}
+        return jsonify({"ok": True, **service.unpin_page(body.get("device_id"))})
+
     @app.get("/api/settings")
     @api
     def settings_get():
@@ -476,6 +488,74 @@ def create_app(service: Service) -> Flask:
         return jsonify({"ok": True, "settings": s})
 
     # ------------------------------------------------------------------
+    # weather / ping content configuration
+    # ------------------------------------------------------------------
+    @app.get("/api/weather")
+    @api
+    def weather_get():
+        return no_cache(jsonify({"ok": True, **service.weather_status()}))
+
+    @app.get("/api/weather/search")
+    @api
+    def weather_search():
+        q = (request.args.get("q") or "").strip()
+        if not q:
+            return _json_error("缺少查询词 q")
+        return jsonify({"ok": True, "results": service.search_weather(q)})
+
+    @app.post("/api/weather/refresh")
+    @api
+    def weather_refresh():
+        body = request.get_json(silent=True) or {}
+        city = body.get("city")
+        status = service.refresh_weather(city if city is not None else None)
+        return jsonify({"ok": True, **status})
+
+    @app.post("/api/ping/test")
+    @api
+    def ping_test():
+        body = request.get_json(silent=True) or {}
+        res = service.ping_test(body.get("host"))
+        return jsonify({"ok": True, **res})
+
+    # ------------------------------------------------------------------
+    # playlists (saved media playlists for looped playback)
+    # ------------------------------------------------------------------
+    @app.get("/api/playlists")
+    @api
+    def playlists_list():
+        return no_cache(jsonify({"ok": True, "playlists": service.store.list_playlists()}))
+
+    @app.get("/api/playlists/<pid>")
+    @api
+    def playlist_get(pid):
+        pl = service.store.get_playlist(pid)
+        if pl is None:
+            return _json_error("播放列表不存在", 404)
+        return jsonify({"ok": True, "playlist": pl})
+
+    @app.post("/api/playlists")
+    @api
+    def playlist_add():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json_error("请求体必须是 JSON")
+        pl = service.store.add_playlist(body)
+        return jsonify({"ok": True, "playlist": pl})
+
+    @app.put("/api/playlists/<pid>")
+    @api
+    def playlist_update(pid):
+        body = request.get_json(silent=True) or {}
+        pl = service.store.update_playlist(pid, body)
+        return jsonify({"ok": True, "playlist": pl})
+
+    @app.delete("/api/playlists/<pid>")
+    @api
+    def playlist_delete(pid):
+        return jsonify({"ok": service.store.delete_playlist(pid)})
+
+    # ------------------------------------------------------------------
     # media
     # ------------------------------------------------------------------
     @app.get("/api/media")
@@ -486,18 +566,14 @@ def create_app(service: Service) -> Flask:
     @app.post("/api/media")
     @api
     def media_upload():
-        filename = ""
-        data = b""
         if "file" in request.files:
             f = request.files["file"]
             filename = f.filename or "upload"
-            data = f.read()
+            stream = f.stream
         else:
             filename = request.headers.get("X-Filename") or request.args.get("filename") or "upload.bin"
-            data = request.get_data() or b""
-        if not data:
-            return _json_error("上传内容为空")
-        entry = service.library.save_upload(filename, data)
+            stream = request.stream
+        entry = service.library.save_upload_stream(filename, stream)
         return jsonify({"ok": True, "media": entry})
 
     @app.delete("/api/media/<mid>")

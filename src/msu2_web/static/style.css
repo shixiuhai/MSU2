@@ -709,13 +709,14 @@ label { color: var(--muted); font-size: 12.5px; }
 
 /* ---------- persistent virtual-screen dock ---------- */
 .screen-dock {
-  position: fixed; right: 18px; bottom: 18px; z-index: 60; width: 250px;
+  position: fixed; left: 18px; bottom: 18px; z-index: 60; width: 250px;
   background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
   box-shadow: var(--shadow-md); overflow: hidden;
 }
 .screen-dock.collapsed .dock-body { display: none; }
 .screen-dock.collapsed .dock-head { border-bottom: 0; }
-.dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; cursor: pointer; border-bottom: 1px solid var(--border); }
+.dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; cursor: move; border-bottom: 1px solid var(--border); user-select: none; touch-action: none; }
+.screen-dock.dragging { box-shadow: var(--shadow-lg); opacity: 0.96; }
 .dock-title { font-size: 11.5px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
 .dock-body { padding: 10px; }
 .dock-screen { background: #05070a; border: 1px solid var(--border); border-radius: 8px; padding: 6px; display: flex; justify-content: center; }
@@ -755,3 +756,89 @@ label { color: var(--muted); font-size: 12.5px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---------- playlist / playback / quick rotation (v2.3) ---------- */
+.rot-toggle { cursor: pointer; }
+.rot-toggle:hover { border-color: var(--border-strong); color: var(--text); }
+.rot-toggle .dot { background: var(--dim); box-shadow: none; }
+.rot-toggle.ok, .rot-toggle.lock { color: var(--text); border-color: var(--accent-border); background: var(--accent-soft); }
+.rot-toggle.ok .dot { background: var(--green); }
+.rot-toggle.lock .dot { background: var(--accent); }
+.rot-toggle:not(.ok):not(.lock) .dot { background: var(--dim); }
+.page-rot-state { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+.playback-bar .pb-cur { color: var(--muted); font-size: 12px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.playback-bar .progress { min-width: 120px; }
+
+.playlist-list { display: flex; flex-direction: column; gap: 8px; }
+.playlist-row {
+  display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px; flex-wrap: wrap;
+}
+.playlist-row .pl-main { min-width: 0; flex: 1; }
+.playlist-row .pl-name { font-weight: 650; font-size: 13px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.playlist-row .pl-desc { color: var(--dim); font-size: 11.5px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 680px; }
+.playlist-row .pl-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.pl-editor-body { display: flex; flex-direction: column; gap: 4px; }
+.pl-picker { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; min-height: 0; flex: 1; }
+.pl-picker > div { display: flex; flex-direction: column; min-height: 0; }
+.pl-list { display: flex; flex-direction: column; gap: 5px; overflow-y: auto; max-height: 300px; padding-right: 2px; }
+.pl-item {
+  display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; min-width: 0;
+}
+.pl-item .pl-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-item .pl-idx { width: 18px; color: var(--dim); font-family: var(--mono); font-size: 11px; text-align: right; flex-shrink: 0; }
+.pl-item .pl-ops { display: flex; gap: 2px; flex-shrink: 0; }
+.pl-item .pl-ops button {
+  width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--muted); cursor: pointer; display: grid; place-items: center; font-size: 11px; padding: 0;
+}
+.pl-item .pl-ops button:hover { background: var(--surface-3); color: var(--text); }
+.pl-item .pl-ops button:disabled { opacity: 0.3; cursor: not-allowed; }
+.tpl-foot { display: flex; align-items: center; gap: 8px; padding: 11px 20px; border-top: 1px solid var(--border); flex-shrink: 0; }
+.upload-status { margin-top: 8px; font-size: 12px; color: var(--muted); min-height: 18px; }
+.page-row .pg-handle {
+  cursor: grab; color: var(--dim); font-size: 12px; letter-spacing: -1px; user-select: none;
+  padding: 2px 3px; border-radius: 5px; flex-shrink: 0;
+}
+.page-row .pg-handle:hover { color: var(--accent); background: var(--accent-soft); }
+.page-row.dragging { opacity: 0.45; }
+.page-row.drag-over { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-border); }
+@media (max-width: 900px) {
+  .pl-picker { grid-template-columns: 1fr; }
+  .playlist-row .pl-actions { margin-left: 0; }
+}
+
+/* ---------- media batch management (v2.3) ---------- */
+.media-batch-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; margin-bottom: 4px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.media-batch-bar select { padding: 4px 8px; font-size: 12px; }
+.media-batch-bar .btn.sm { padding: 4px 9px; font-size: 12px; }
+@media (max-width: 900px) {
+  .media-batch-bar select { width: 100% !important; }
+}
+
+/* ---------- template content configuration modal (v2.3) ---------- */
+.big-modal.cfg-modal { width: min(840px, 100%); height: min(90vh, 860px); }
+.cfg-body { display: flex; flex-direction: column; gap: 12px; }
+.cfg-section {
+  padding: 12px 13px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-2);
+}
+.cfg-section .prop-title { margin-bottom: 8px; }
+.cfg-section .field > span { font-size: 11.5px; }
+.cfg-candidates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cfg-status { margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.cfg-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 5px 0; font-size: 12.5px; border-bottom: 1px dashed var(--border);
+}
+.cfg-row:last-child { border-bottom: 0; }
+.cfg-row > span:first-child { color: var(--muted); flex-shrink: 0; }
+.cfg-row select { max-width: 260px; padding: 4px 8px; font-size: 12px; }
+.cfg-row code { font-family: var(--mono); font-size: 11px; }
+.tpl-need { color: var(--amber); }

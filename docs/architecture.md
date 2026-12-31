@@ -41,12 +41,12 @@
 | `device.py` | 串口设备封装：端口发现、打开+握手、SFR 信息读取、ADC、Flash 读写、帧发送；`SimulatedDevice` 无硬件仿真 | `list_serial_ports`、`candidate_ports`、`MSU2Device`、`SimulatedDevice` |
 | `metrics.py` | 主机指标采集线程（1 Hz）：CPU 总/每核/频率/Load、内存/Swap、磁盘使用与 IO、网络速率、温度/传感器、电池、进程 Top CPU/内存、uptime、农历、可选 ping/天气/媒体播放信息；维护 `history` 环形队列 | `MetricsCollector.sample/snapshot/history_for` |
 | `renderer.py` | 把 `layout + metrics` 画成 PIL 图像：字体查找（Noto CJK / 文泉驿 / DejaVu）、12 种组件渲染、模板变量、颜色/对齐、RGB565 量化、设备变换（旋转/镜像/亮度/防烧屏） | `Renderer.render`、`preview_image`、`transform_for_device`、`template_context` |
-| `defaults.py` | 内置布局、默认页面与设置、**39 个分类模板目录**（监控/时钟/信息/展示/极简，横屏 25 + 竖屏 14，带 `category`/`description`/`builtin`） | `SEED_LAYOUTS`、`SEED_PAGES`、`TEMPLATES`、`get_templates()` |
-| `layouts.py` | 持久化：`data/layouts/*.json`、`data/state.json`、`data/templates.json`（自定义模板）、`data/trash/`（软删除回收站）；校验与清理非法布局；原子写盘（临时文件 + `os.replace`） | `Store`、`validate_layout`、`validate_widget` |
-| `media.py` | 媒体库：上传/探测（PIL/ffprobe）/缩略图；`Playback` 帧生成器（图片/GIF/视频 ffmpeg/幻灯片） | `MediaLibrary`、`Playback.frames()` |
+| `defaults.py` | 内置布局（15 个）、**默认 12 页轮播**与迁移版本 `DEFAULTS_REV`、设置、**50 个分类模板目录**（监控 24/时钟 6/信息 8/展示 8/极简 4，横屏 25 + 竖屏 25 一一对应，带 `category`/`description`/`builtin`） | `SEED_LAYOUTS`、`SEED_PAGES`、`TEMPLATES`、`get_templates()` |
+| `layouts.py` | 持久化：`data/layouts/*.json`、`data/state.json`（含播放列表 `playlists`、`defaults_rev`）、`data/templates.json`（自定义模板）、`data/trash/`（软删除回收站）；校验与清理非法布局；原子写盘（临时文件 + `os.replace`） | `Store`、`validate_layout`、`validate_widget` |
+| `media.py` | 媒体库：流式上传（1 MB 分块写盘，上限 `MSU2_MAX_UPLOAD_MB` 默认 4096）/探测/缩略图；`Playback` 帧生成器（单图/GIF/视频、幻灯片/播放列表混排、`skip(±1)` 上下项、按项进度） | `MediaLibrary.save_upload_stream`、`Playback.frames()/skip()` |
 | `service.py` | 业务编排：设备管理器、worker、轮播、播放线程、触摸状态机、离线烧录任务、预览 PNG、状态快照 | `Service`、`DeviceHandle` |
 | `server.py` | HTTP 层：所有 `/api/*` 路由、静态文件、可选 token、SSE、`waitress.serve`、`main()` 参数与 `.env` | `create_app`、`main`、`load_env_file` |
-| `static/` | 前端：单页应用（无构建、无 CDN）；深/浅/跟随系统主题（CSS 变量令牌）；布局编辑器 v2.1（组件库/图层、自动适应画布、对齐参考线、三栏 Inspector）；模板库弹窗；回收站；虚拟屏幕小窗 | `index.html`、`app.js`、`style.css` |
+| `static/` | 前端：单页应用（无构建、无 CDN）；深/浅/跟随系统主题（CSS 变量令牌）；布局编辑器 v2.1（组件库/图层、自动适应画布、对齐参考线、三栏 Inspector）；模板库弹窗 + 模板内容配置弹窗（天气/Ping/图片）；回收站；媒体库播放列表 + 批量管理 + 上传进度；页面拖拽排序；顶栏轮播开关；虚拟屏幕小窗（默认左下角、可拖动、双击复位） | `index.html`、`app.js`、`style.css` |
 
 ## 3. 线程模型与并发
 
@@ -130,6 +130,8 @@ worker 循环 ──► 异常/断开 → device.close() → alive=False → 管
 指标 key（`METRIC_OPTIONS`）：`cpu, mem, swap, disk, temp, net_down, net_up, disk_read, disk_write,
 load1, cpu_freq, battery, ping, uptime, processes`。格式化规则在 `renderer.format_metric`。
 
+**默认轮播与升级迁移（v2.2）**：`SEED_LAYOUTS_V2_ADDITIONS`（性能仪表盘/网络/存储/极简 CPU/大时钟/天气/IP 二维码/主机信息）与 `SEED_PAGES_V2_ADDITIONS` 组成 12 页默认轮播；`Store._load_or_seed` 发现老 `data/` 的 `defaults_rev < D.DEFAULTS_REV` 时调用 `_apply_defaults_v2`：补齐缺失的默认布局文件，并只追加 id/名称/布局都不冲突的页面（已有「主机信息」页面时不会重复添加）。
+
 **组件 / 模板 / 布局的关系（v2.1）**
 
 - **组件（widget）**：布局里的最小单元，12 种，定义见上表；编辑器左侧「组件库」添加。
@@ -139,6 +141,10 @@ load1, cpu_freq, battery, ping, uptime, processes`。格式化规则在 `rendere
   `data/templates.json`（id 前缀 `tpl-c-`，可 PUT/DELETE）。
 - **布局（layout）**：用户可编辑的实例。用模板新建时**复制**模板内容并通过 `template_id` /
   `template_name` 记录来源（仅溯源，不与模板联动：修改布局不改模板，删除模板不影响布局）。
+- **固定页面（pin）**：`Service.pin_page(page_id, device_id?)` 把 `settings.rotation_enabled=False`、
+  `settings.pinned_page=page_id`，停止播放并把目标设备（未指定则为全部设备）的 `active_page` 切到该页；
+  `unpin_page()` 清空 `pinned_page` 并重新开启轮播；`update_settings({rotation_enabled:true})`（顶栏开关 / 保存轮播设置）
+  也会自动清空固定；`Store.delete_page()` 删除被固定的页面时清空 `pinned_page`。固定状态下 `_maybe_rotate` 因轮播关闭不再切页。
 - **回收站**：`Store.delete_layout()` 默认把布局 JSON 写入 `data/trash/<id>-<毫秒>.json`
   （`{trash_id, deleted_at, layout}`）并删除原文件；`restore_trash()` 恢复（id 冲突时自动加 `-2` 后缀并给名称加「（恢复）」）；
   `?permanent=1` 跳过回收站直接删除。被页面引用的布局仍然拒绝删除。
@@ -157,16 +163,20 @@ fieldDefs` 补上 UI。⑤ `tests/test_renderer.py` 补渲染测试。
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | `{ok,name,version,time,uptime,sim}` |
-| GET | `/api/state` | `{app, devices[], pages[], layouts[], settings, media[], touch_actions}` |
-| GET | `/api/metrics` | 指标快照 + `history{key:[...]}` |
+| GET | `/api/state` | `{app, devices[], pages[], layouts[], settings, media[], playlists[], touch_actions}`（`app.max_upload_mb` 告知上传上限） |
+| GET | `/api/metrics` | 指标快照 + `history{key:[...]}` + `weather` / `weather_meta` |
+| GET | `/api/weather` | 天气状态 `{city, weather, meta, ok, error, updated}` |
+| GET | `/api/weather/search?q=` | 城市搜索（Open-Meteo 地理编码，支持中文/英文/「纬度,经度」） |
+| POST | `/api/weather/refresh` | `{city?}` 保存城市并同步刷新天气，返回状态（失败返回 `error`，不填假数据） |
+| POST | `/api/ping/test` | `{host}` 保存并测试 Ping，返回 `{host, ok, ms}` |
 | GET | `/api/devices` / `/api/devices/<id>` | 设备列表 / 详情（含 `sfr`） |
 | POST | `/api/devices/scan` | 立即扫描串口 |
 | POST | `/api/devices/<id>/reconnect` | 断开并重连该设备 |
 | POST | `/api/devices/<id>/settings` | 更新 `flip/orientation/mirror_h/mirror_v/brightness/touch/active_page` |
 | POST | `/api/devices/<id>/page` | `{page_id}` 或 `{step:±1}` 切页（停止播放） |
 | POST | `/api/devices/<id>/clear` | 清屏（填黑） |
-| POST | `/api/devices/<id>/play` | `{media_id, fit, loop, fps}` 或 `{kind:"slideshow", media_ids, interval, fit, loop}` |
-| POST | `/api/devices/<id>/playback` | `{action: pause|resume|stop|toggle}` |
+| POST | `/api/devices/<id>/play` | `{media_id, fit, loop, fps}` / `{playlist_id}`（沿用列表设置，可覆盖）/ `{kind:"slideshow", media_ids, interval, fit, loop}` |
+| POST | `/api/devices/<id>/playback` | `{action: pause|resume|stop|toggle|next|prev}`（next/prev 用于播放列表/幻灯片切项） |
 | GET | `/api/devices/<id>/preview.png?scale=4` | 当前实际发送帧（含翻转/亮度模拟） |
 | GET | `/api/devices/<id>/simulated.png?scale=3&flip=&orientation=&mirror_h=&mirror_v=&brightness=&layout=` | 按当前/覆盖设置渲染「面板最终显示」 |
 | GET | `/api/devices/<id>/sfr` | SFR 变量表 + 值 |
@@ -187,8 +197,11 @@ fieldDefs` 补上 UI。⑤ `tests/test_renderer.py` 补渲染测试。
 | DELETE | `/api/trash/<trash_id>` | 彻底删除回收站条目 |
 | POST | `/api/trash/empty` | 清空回收站 |
 | GET/POST/PUT/DELETE | `/api/pages[/<id>]`、`/api/pages/reorder` | 页面 CRUD 与排序 |
+| POST | `/api/pages/<id>/pin` | `{device_id?}` 关闭自动轮播并固定显示该页（停止播放、设备切到该页、`settings.pinned_page=<id>`）；未知页面 404 |
+| POST | `/api/pages/unpin` | `{device_id?}` 取消固定并恢复自动轮播（当前页保留完整时长） |
 | GET/POST | `/api/settings` | 全局设置 |
-| GET/POST/DELETE | `/api/media[/<id>][/thumb|/file]` | 媒体上传/列表/缩略图/删除 |
+| GET/POST/PUT/DELETE | `/api/playlists[/<id>]` | 播放列表 CRUD：`{name, media_ids, interval, fps, loop, fit}` |
+| GET/POST/DELETE | `/api/media[/<id>][/thumb|/file]` | 媒体列表/流式上传（默认上限 `MSU2_MAX_UPLOAD_MB=4096` MB，视频时长不限）/缩略图/删除 |
 | POST | `/api/sim/touch` | 模拟触摸 `{gesture: click|long|double}`（仅模拟屏） |
 | GET | `/api/logs?lines=200` | 日志尾部 |
 | GET | `/api/events` | SSE：每秒推 设备状态/播放/flash 进度 |
@@ -204,8 +217,9 @@ POST /api/devices/<id>/play
            image     : 加载一次 → 每个 interval 重复 yield（发送端按指纹去重）
            gif       : PIL 逐帧 seek → fit，按帧 duration yield（循环）
            video     : ffmpeg -i <file> -vf "fps=N,scale=...[,crop/pad]" -f rawvideo -pix_fmt rgb24 -
-                       每帧 W*H*3 字节 → Image.frombytes → yield (帧, 1/fps)
-           slideshow : 遍历 media_ids，图片停留 interval，GIF 播完一轮后切下一项
+                       每帧 W*H*3 字节 → Image.frombytes → yield (帧, 1/fps)；流式解码，时长不限
+           slideshow/playlist : 按 media_ids 顺序；图片/GIF 停留 interval；视频 loop=False 播完一次再切下一项；
+                       pb.skip(±1) 设置 `_skip_to` 立即中断当前项并跳转（下一项/上一项，循环回绕）
          worker：paused 检查 → _finalize（旋转/镜像/亮度/防烧屏/RGB565）→ 指纹去重 → send_frame
                  → interruptible sleep(delay)
          结束/出错：清除 playback → dirty.set() → 看板 worker 自动恢复当前页
@@ -213,6 +227,14 @@ POST /api/devices/<id>/play
 
 - 视频解码在独立 ffmpeg 子进程，停止时 `terminate()`（必要时 `kill()`）。
 - 帧率上限 1–30 fps（默认 12）；实际吞吐受 USB 与设备渲染限制，见 `docs/testing.md` 的实测数据。
+- 播放列表：`state.json` 的 `playlists`（`{id,name,media_ids,interval,fps,loop,fit}`），API `/api/playlists`；
+  `POST /api/devices/<id>/play {playlist_id}` 播放；`/playback {action: next|prev}` 切项；删除媒体会从所有播放列表移除引用。
+- 停止/播完播放：`_stop_playback` 与播放线程 `finally` 都会重置 `page_since=now` 并 `dirty.set()`，
+  立即恢复当前页看板，并让该页完整显示一个页面时长后再继续轮播；播放期间 worker 不执行 `_maybe_rotate`。
+- 触摸动作：`next_page / prev_page / flip / toggle_play / stop_playback / next_media / toggle_rotation / clear / none`。
+- 天气/内容配置：`MetricsCollector` 维护 `_weather_data/_weather_meta`；Open-Meteo 地理编码支持后缀归一化与「lat,lon」
+  直填，城市变更清空旧数据、`refresh_weather()` 同步刷新并更新快照；`renderer.template_context` 在无天气时输出
+  「未配置天气 / --」占位（不造数），图片组件无媒体时绘制「未选择图片」占位；`marquee` 双拷贝无缝循环。
 - 离线槽位：`offline_still` = 图片 fit 160×80 → RGB565 big-endian 25 600 B → 擦页 3826 起 100 页 →
   逐页（64 × `04 ii word` + `03 03 page 01`）；`anim` = 抽取 36 帧 → 页 0 起每帧 100 页，共 3600 页。
 
@@ -227,7 +249,8 @@ worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
 按住:  now - press_start > 0.5 s 且未触发过长按 → 触发 "long"（清 pending）
 松开:  touch_down=False（单击不立即触发，等待双击窗口）
 循环:  pending_click 且已松开且 now - pending_at ≥ 0.65 s → 触发 "click"
-动作:  ds.touch[gesture] ∈ next_page / prev_page / flip / toggle_play / stop_playback / clear / none
+动作:  ds.touch[gesture] ∈ next_page / prev_page / flip / toggle_play / stop_playback /
+       next_media / toggle_rotation / clear / none
 ```
 
 ## 9. 持久化格式（`data/state.json`）
@@ -236,16 +259,18 @@ worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
 {
   "settings": {"refresh_interval":1.0,"rotation_enabled":true,"rotation_interval":5.0,
                "brightness":100,"anti_burn":false,"ping_host":"","weather_city":"",
-               "web_token":"","portrait_rotate":"cw"},
+               "web_token":"","portrait_rotate":"cw","pinned_page":""},
   "pages": [{"id":"overview","name":"主机总览","layout":"overview","duration":5,"enabled":true}],
   "device_settings": {"<device-id>": {"flip":0,"orientation":"landscape","mirror_h":false,
                        "mirror_v":false,"brightness":100,"active_page":"overview",
                        "touch":{"click":"next_page","double":"prev_page","long":"flip"}}},
-  "media": [{"id":"...","name":"a.png","type":"image","file":"....png","size":123,"created":0}]
+  "media": [{"id":"...","name":"a.png","type":"image","file":"....png","size":123,"created":0}],
+  "playlists": [{"id":"pl-...","name":"循环轮播","media_ids":["..."],"interval":3.0,"fps":12,"loop":true,"fit":"contain"}]
 }
 ```
 
 写入使用 `tempfile.mkstemp` + `os.replace` 原子替换；启动时对缺失字段用默认值补齐（向前兼容）。
+state.json 还包含 `defaults_rev`（当前 `2`），用于一次性补齐新版默认轮播布局/页面。
 自定义模板在 `data/templates.json`（`{"templates":[...], "updated":...}`）；回收站在 `data/trash/`，每项一个 JSON。
 
 ## 10. 多架构与依赖
@@ -258,8 +283,8 @@ worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
 ## 11. 测试策略
 
 - `tests/test_protocol.py`：包格式、帧编解码往返（随机/稀疏/稠密/残块）、SFR 解析。
-- `tests/test_renderer.py`：布局校验、39 个模板元数据/分类/组件覆盖/全部渲染、模板变量、RGB565 量化、旋转/镜像/亮度。
-- `tests/test_api.py`：模拟屏 + Flask test client 跑完整 API 流程（布局、模板 CRUD/预览/使用计数、回收站恢复/彻底删除、页面、媒体、播放、触摸、烧录、鉴权、SSE）。
-- `tests/e2e_web.js`：Playwright + Chrome 打开真实页面，逐页逐按钮验证 UI 与后端联动、无 console error、截图（含编辑器 v2.1 对齐/图层/真机预览、模板库/自定义模板、回收站、亮暗主题、移动端编辑器）。
+- `tests/test_renderer.py`：布局校验、50 个模板元数据/分类/横竖屏数量对等/组件覆盖/全部渲染、天气兜底、图片占位、模板变量、RGB565 量化、旋转/镜像/亮度。
+- `tests/test_api.py`：模拟屏 + Flask test client 跑完整 API 流程（布局、模板 CRUD/预览/使用计数、回收站恢复/彻底删除、页面固定/恢复轮播、媒体、播放列表、播放控制与跳过、停止后轮播恢复、长视频/流式上传、天气/Ping 配置、触摸、烧录、鉴权、SSE）。
+- `tests/e2e_web.js`：Playwright + Chrome 打开真实页面，逐页逐按钮验证 UI 与后端联动、无 console error、截图（含编辑器 v2.1 对齐/图层/真机预览、模板库/内容配置弹窗/自定义模板、回收站、播放列表/批量管理、固定页面/关闭轮播、虚拟屏幕拖动、亮暗主题、移动端编辑器）。
 - `tests/test_real_device.py`：真机（`/dev/ttyACM0`）只读测试 + 小帧发送 + 方向翻转恢复；无设备自动跳过。
 - 手工/脚本真机 E2E：通过运行中的服务（8095）切换页面、播放媒体、模拟预览、设置翻转等（见 `docs/testing.md`）。

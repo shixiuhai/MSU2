@@ -19,7 +19,20 @@ from msu2_web.metrics import human_bytes
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".ico", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".avi", ".mov", ".m4v", ".flv", ".ts", ".mpg", ".mpeg"}
-MAX_UPLOAD = 512 * 1024 * 1024
+
+
+def max_upload_bytes() -> int:
+    """Configurable upload limit (MSU2_MAX_UPLOAD_MB, default 4096 MB).
+    Uploads are streamed to disk in 1 MB chunks, so memory use stays flat
+    regardless of file size / video duration."""
+    try:
+        mb = int(os.environ.get("MSU2_MAX_UPLOAD_MB", "4096"))
+    except Exception:
+        mb = 4096
+    return max(1, min(65536, mb)) * 1024 * 1024
+
+
+MAX_UPLOAD = max_upload_bytes()
 
 
 class MediaError(Exception):
@@ -105,9 +118,11 @@ class MediaLibrary:
         return None
 
     def save_upload(self, filename: str, data: bytes) -> dict:
-        if len(data) > MAX_UPLOAD:
-            raise MediaError("文件过大")
-        mtype = self.detect_type(filename)
+        return self.save_upload_stream(filename, io.BytesIO(data))
+
+    def save_upload_stream(self, filename: str, stream, max_bytes: Optional[int] = None) -> dict:
+        """Stream an upload to disk in 1 MB chunks (no full-file read in memory)."""
+        mtype = self.detect_type(filename or "")
         if mtype is None:
             raise MediaError("不支持的文件类型")
         name = os.path.basename(filename or "upload")
@@ -116,34 +131,47 @@ class MediaLibrary:
         fname = f"{mid}{ext}"
         path = os.path.join(self.media_dir, fname)
         os.makedirs(self.media_dir, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
-        entry = {
-            "id": mid, "name": name, "type": mtype, "file": fname,
-            "size": len(data), "created": time.time(),
-        }
+        limit = int(max_bytes) if max_bytes else max_upload_bytes()
+        size = 0
         try:
-            if mtype in ("image", "gif"):
-                with Image.open(path) as im:
-                    entry["width"], entry["height"] = im.size
-                    if mtype == "gif":
-                        entry["frames"] = getattr(im, "n_frames", 1)
-                        dur = 0.0
-                        for i in range(min(getattr(im, "n_frames", 1), 200)):
-                            im.seek(i)
-                            dur += float(im.info.get("duration", 80) or 80) / 1000.0
-                        entry["duration"] = round(dur, 2)
-            else:
-                info = probe_video(path)
-                entry.update({k: v for k, v in info.items() if v is not None})
-        except Exception:
-            pass
-        try:
+            with open(path, "wb") as out:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise MediaError(f"文件过大（上限 {limit // (1024 * 1024)} MB，可设 MSU2_MAX_UPLOAD_MB 调整）")
+                    out.write(chunk)
+            if size == 0:
+                raise MediaError("上传内容为空")
+            entry = {
+                "id": mid, "name": name, "type": mtype, "file": fname,
+                "size": size, "created": time.time(),
+            }
+            try:
+                if mtype in ("image", "gif"):
+                    with Image.open(path) as im:
+                        entry["width"], entry["height"] = im.size
+                        if mtype == "gif":
+                            entry["frames"] = getattr(im, "n_frames", 1)
+                            dur = 0.0
+                            for i in range(min(getattr(im, "n_frames", 1), 200)):
+                                im.seek(i)
+                                dur += float(im.info.get("duration", 80) or 80) / 1000.0
+                            entry["duration"] = round(dur, 2)
+                else:
+                    info = probe_video(path)
+                    entry.update({k: v for k, v in info.items() if v is not None})
+            except Exception:
+                pass
             return self.store.add_media(entry)
         except Exception:
-            pass
-        self.store.add_media(entry)
-        return entry
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
 
     def path(self, entry: dict) -> str:
         return os.path.join(self.media_dir, entry.get("file", ""))
@@ -196,6 +224,12 @@ class Playback:
     ``frames()`` yields ``(image, delay_seconds)``.  The caller sends the
     image and then sleeps up to ``delay`` (interruptibly).  For videos the
     delay is ``1 / fps`` and ffmpeg already paces the stream.
+
+    Supports single image / GIF / video and slideshow / playlist playback.
+    A playlist may mix images, GIFs and videos: videos play once through
+    (loop=False per item) and then advance; images hold for ``interval``.
+    ``skip(±1)`` jumps to the next / previous item (wraps around) and
+    interrupts the current image hold / GIF / video promptly.
     """
 
     def __init__(self, library: MediaLibrary, request: dict, canvas_size=(p.WIDTH, p.HEIGHT)):
@@ -208,9 +242,15 @@ class Playback:
         self.fps = max(1, min(30, int(request.get("fps", 12))))
         self.interval = max(0.3, min(3600.0, float(request.get("interval", 3.0))))
         self.media_ids = request.get("media_ids") or ([request["media_id"]] if request.get("media_id") else [])
-        self.title = request.get("title") or self.kind
+        self.playlist_id = request.get("playlist_id")
+        self.playlist_name = request.get("playlist_name")
+        self.title = request.get("title") or self.playlist_name or self.kind
         self.index = 0
         self.frames_sent = 0
+        self.item_frames = 0
+        self.item_started = time.monotonic()
+        self.item_duration = None
+        self._skip_to: Optional[int] = None
         self.started = time.time()
         self._proc: Optional[subprocess.Popen] = None
         self._closed = False
@@ -240,6 +280,18 @@ class Playback:
     def closed(self) -> bool:
         return self._closed
 
+    def skip(self, delta: int = 1) -> bool:
+        """Jump to next/previous item in a slideshow/playlist (wraps around)."""
+        if self.kind != "slideshow":
+            return False
+        entries = self._entries_for_slideshow()
+        if len(entries) < 2:
+            return False
+        with self.lock:
+            base = self._skip_to if self._skip_to is not None else self.index
+            self._skip_to = (base + int(delta)) % len(entries)
+        return True
+
     # -- helpers -----------------------------------------------------------
     def _entries_for_slideshow(self) -> list[dict]:
         out = []
@@ -259,16 +311,20 @@ class Playback:
             return None
 
     def _image_frames(self, entry: dict) -> Iterator[tuple[Image.Image, float]]:
+        """Hold one image for ``interval`` seconds (repeat while looping)."""
         img = self._fitted_from_file(entry)
         if img is None:
             return
+        self.item_duration = self.interval
         while not self._closed:
             yield img, max(self.interval, 1.0)
             if not self.loop:
                 break
 
-    def _gif_frames(self, entry: dict) -> Iterator[tuple[Image.Image, float]]:
+    def _gif_frames(self, entry: dict, loop: Optional[bool] = None) -> Iterator[tuple[Image.Image, float]]:
+        """Decode GIF frames with their per-frame delays; stops early on skip/close."""
         path = self.library.path(entry)
+        loop = self.loop if loop is None else loop
         while not self._closed:
             try:
                 im = Image.open(path)
@@ -276,12 +332,13 @@ class Playback:
                 self.error = str(exc)
                 return
             try:
-                while not self._closed:
+                while not self._closed and self._skip_to is None:
                     try:
                         dur = float(im.info.get("duration", 80) or 80) / 1000.0
                     except Exception:
                         dur = 0.08
                     frame = fit_image(im.convert("RGB"), self.W, self.H, self.fit)
+                    self.item_frames += 1
                     yield frame, max(0.02, min(dur, 2.0))
                     try:
                         im.seek(im.tell() + 1)
@@ -292,15 +349,22 @@ class Playback:
                     im.close()
                 except Exception:
                     pass
-            if not self.loop:
+            if not loop or self._skip_to is not None:
                 break
 
-    def _video_frames(self, entry: dict) -> Iterator[tuple[Image.Image, float]]:
+    def _video_frames(self, entry: dict, loop: Optional[bool] = None) -> Iterator[tuple[Image.Image, float]]:
+        """Stream raw RGB frames from ffmpeg one at a time (constant memory, any length).
+
+        ffmpeg is spawned per pass and terminated when the generator is closed,
+        skipped or reaches EOF; loop=True restarts it for the next pass.
+        """
         ff = ffmpeg_path()
         if not ff:
             self.error = "未安装 ffmpeg"
             return
         path = self.library.path(entry)
+        loop = self.loop if loop is None else loop
+        self.item_duration = entry.get("duration")
         if self.fit == "cover":
             vf = f"fps={self.fps},scale={self.W}:{self.H}:force_original_aspect_ratio=increase,crop={self.W}:{self.H}"
         elif self.fit == "stretch":
@@ -313,7 +377,7 @@ class Playback:
         frame_size = self.W * self.H * 3
         delay = 1.0 / self.fps
         loops = 0
-        while not self._closed and (loops == 0 or self.loop):
+        while not self._closed and (loops == 0 or loop):
             loops += 1
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -324,11 +388,12 @@ class Playback:
             with self.lock:
                 self._proc = proc
             try:
-                while not self._closed:
+                while not self._closed and self._skip_to is None:
                     data = proc.stdout.read(frame_size)
                     if not data or len(data) < frame_size:
                         break
                     img = Image.frombytes("RGB", (self.W, self.H), data)
+                    self.item_frames += 1
                     yield img, delay
             finally:
                 try:
@@ -347,49 +412,63 @@ class Playback:
                 with self.lock:
                     if self._proc is proc:
                         self._proc = None
-
-    def _slideshow_frames(self) -> Iterator[tuple[Image.Image, float]]:
-        entries = self._entries_for_slideshow()
-        if not entries:
-            return
-        while not self._closed:
-            for e in entries:
-                if self._closed:
-                    return
-                if e.get("type") == "gif":
-                    yield from self._gif_frames_once(e)
-                else:
-                    img = self._fitted_from_file(e)
-                    if img is None:
-                        continue
-                    t_end = time.monotonic() + self.interval
-                    while time.monotonic() < t_end and not self._closed:
-                        yield img, 0.12
-            if not self.loop:
+            if self._skip_to is not None:
                 break
 
     def _gif_frames_once(self, entry: dict) -> Iterator[tuple[Image.Image, float]]:
-        path = self.library.path(entry)
-        try:
-            im = Image.open(path)
-        except Exception:
+        yield from self._gif_frames(entry, loop=False)
+
+    def _slideshow_frames(self) -> Iterator[tuple[Image.Image, float]]:
+        """Play a persisted playlist / ad-hoc slideshow with mixed media types.
+
+        Images hold for ``interval``; GIFs play once; videos play through once
+        and then advance. ``_skip_to`` (set by skip()) takes effect at the next
+        item boundary and interrupts the current item immediately.
+        """
+        entries = self._entries_for_slideshow()
+        if not entries:
+            self.error = "播放列表为空或媒体已删除"
             return
-        try:
-            while not self._closed:
-                try:
-                    dur = float(im.info.get("duration", 80) or 80) / 1000.0
-                except Exception:
-                    dur = 0.08
-                yield fit_image(im.convert("RGB"), self.W, self.H, self.fit), max(0.02, dur)
-                try:
-                    im.seek(im.tell() + 1)
-                except EOFError:
-                    break
-        finally:
-            try:
-                im.close()
-            except Exception:
-                pass
+        n = len(entries)
+        if self.index >= n:
+            self.index = 0
+        first = True
+        while not self._closed:
+            with self.lock:
+                if self._skip_to is not None:
+                    self.index = self._skip_to % n
+                    self._skip_to = None
+                elif not first:
+                    if self.index + 1 >= n:
+                        if not self.loop:
+                            break
+                        self.index = 0
+                    else:
+                        self.index += 1
+            first = False
+            e = entries[self.index]
+            self.title = self.playlist_name or "幻灯片"
+            self.item_frames = 0
+            self.item_started = time.monotonic()
+            etype = e.get("type")
+            self.item_duration = e.get("duration") if etype in ("video", "gif") else self.interval
+            if etype == "video":
+                yield from self._video_frames(e, loop=False)
+            elif etype == "gif":
+                yield from self._gif_frames_once(e)
+            else:
+                img = self._fitted_from_file(e)
+                if img is not None:
+                    t_end = time.monotonic() + self.interval
+                    while (time.monotonic() < t_end and not self._closed
+                           and self._skip_to is None):
+                        yield img, 0.12
+            if self._closed:
+                return
+            with self.lock:
+                has_skip = self._skip_to is not None
+            if not has_skip and not self.loop and self.index >= n - 1:
+                break
 
     # -- public ------------------------------------------------------------
     def frames(self) -> Iterator[tuple[Image.Image, float]]:
@@ -405,6 +484,7 @@ class Playback:
             return
         self.title = entry.get("name") or self.kind
         if entry.get("type") == "gif":
+            self.item_duration = entry.get("duration")
             yield from self._gif_frames(entry)
         elif entry.get("type") == "video":
             yield from self._video_frames(entry)

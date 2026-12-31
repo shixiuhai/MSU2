@@ -181,12 +181,27 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(out.getpixel((5, 5)), (10, 20, 30))
 
 
+    def test_weather_fallback_and_image_placeholder(self):
+        m = sample_metrics()
+        m["weather"] = None
+        ctx = R.template_context(m)
+        self.assertEqual(ctx["weather_temp"], "--")
+        self.assertEqual(ctx["weather_city"], "未配置天气")
+        img = R.render_layout(D.L_WEATHER, m)
+        self.assertEqual(img.size, (160, 80))
+        self.assertGreater(int(np.asarray(img).sum()), 0)
+        lay = {"width": 160, "height": 80, "background": "#000000", "widgets": [
+            {"id": "i", "type": "image", "x": 10, "y": 10, "w": 80, "h": 40, "media_id": ""}]}
+        img2 = R.render_layout(lay, m, media_lookup=lambda mid: None)
+        self.assertGreater(int(np.asarray(img2).sum()), 0)
+
+
 class TemplateCatalogTests(unittest.TestCase):
     """v2.1: categorized built-in template library (39 templates)."""
 
     def test_catalog_size_and_metadata(self):
         tpls = D.get_templates()
-        self.assertGreaterEqual(len(tpls), 35)
+        self.assertGreaterEqual(len(tpls), 45)
         self.assertEqual(len({t["id"] for t in tpls}), len(tpls), "unique template ids")
         self.assertEqual(set(t["category"] for t in tpls), set(D.TEMPLATE_CATEGORIES))
         for cat in D.TEMPLATE_CATEGORIES:
@@ -202,8 +217,13 @@ class TemplateCatalogTests(unittest.TestCase):
         # both orientations well represented
         land = [t for t in tpls if (t["width"], t["height"]) == (160, 80)]
         port = [t for t in tpls if (t["width"], t["height"]) == (80, 160)]
-        self.assertGreaterEqual(len(land), 20)
-        self.assertGreaterEqual(len(port), 10)
+        self.assertGreaterEqual(len(land), 25)
+        self.assertEqual(len(port), len(land), "every landscape template has a portrait twin")
+        # portrait parity per category
+        for cat in D.TEMPLATE_CATEGORIES:
+            lc = sum(1 for t in land if t["category"] == cat)
+            pc = sum(1 for t in port if t["category"] == cat)
+            self.assertEqual(lc, pc, f"category {cat}: landscape/portrait parity ({lc} vs {pc})")
 
     def test_catalog_covers_every_widget_type(self):
         types_used = set()

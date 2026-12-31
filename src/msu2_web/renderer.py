@@ -203,10 +203,15 @@ def template_context(metrics: dict) -> dict:
             "weather_city": w.get("city", ""),
             "weather_tmax": (f"{w['tmax']:.0f}°" if w.get("tmax") is not None else ""),
             "weather_tmin": (f"{w['tmin']:.0f}°" if w.get("tmin") is not None else ""),
+            "weather_feels": (f"{w['feels']:.0f}°C" if w.get("feels") is not None else ""),
+            "weather_humidity": (f"{w['humidity']:.0f}%" if w.get("humidity") is not None else ""),
         })
     else:
-        ctx.update({"weather_desc": "", "weather_temp": "", "weather_city": "",
-                    "weather_tmax": "", "weather_tmin": ""})
+        # Never invent weather data: show an explicit hint until a city is configured
+        # (Settings → 天气城市, or the template content-config dialog).
+        ctx.update({"weather_desc": "未配置", "weather_temp": "--", "weather_city": "未配置天气",
+                    "weather_tmax": "", "weather_tmin": "", "weather_feels": "",
+                    "weather_humidity": ""})
     return ctx
 
 
@@ -672,10 +677,14 @@ class Renderer:
         tw = r - l
         th = b - t
         ty = (h - th) // 2 - t
-        lx = ld.textlength(text, font=font) if False else tw
-        total = tw + w
-        offset = int((now * speed) % total) if total > 0 else 0
-        ld.text((w - offset - l, ty), text, font=font, fill=color + (255,))
+        # Seamless loop: repeat the text with a small gap and draw two copies so
+        # the band never shows an empty "gap frame" while the text wraps around.
+        gap = max(16, int(fs * 2))
+        cycle = max(1, tw + gap)
+        offset = int((now * speed) % cycle)
+        x0 = w - offset
+        ld.text((x0 - l, ty), text, font=font, fill=color + (255,))
+        ld.text((x0 + cycle - l, ty), text, font=font, fill=color + (255,))
         img.paste(layer, (x, y), layer)
 
     def _draw_qr(self, img, box, widget, metrics):
@@ -713,13 +722,16 @@ class Renderer:
 
     def _draw_image(self, img, box, widget, media_lookup):
         x, y, w, h = box
-        if media_lookup is None:
-            return
         mid = widget.get("media_id")
-        if not mid:
-            return
-        src = media_lookup(mid)
+        src = media_lookup(mid) if (media_lookup is not None and mid) else None
         if src is None:
+            # Placeholder hint instead of a silent blank area (configured in
+            # the editor or the template content-config dialog).
+            draw = ImageDraw.Draw(img)
+            f = self.fonts.get(8, "sans", False)
+            hint = "未选择图片" if not mid else "图片缺失"
+            draw_text(draw, box, hint, f, parse_color(widget.get("placeholder_color", "#8a94a6")),
+                      "center", "middle")
             return
         fit = widget.get("fit", "cover")
         out = _fit_image(src, max(1, w), max(1, h), fit)

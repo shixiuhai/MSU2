@@ -162,7 +162,7 @@ def main():
         for pid in created_pages:
             http(f"/api/pages/{pid}", "DELETE")
         for lid in created_layouts:
-            http(f"/api/layouts/{lid}", "DELETE")
+            http(f"/api/layouts/{lid}?permanent=1", "DELETE")
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={
             "flip": orig_dev.get("flip", 0), "orientation": orig_dev.get("orientation", "landscape"),
             "mirror_h": orig_dev.get("mirror_h", False), "mirror_v": orig_dev.get("mirror_v", False),
@@ -187,8 +187,12 @@ def main():
               f"frames={dev['stats']['frames']} last={dev['stats']['last_frame_ms']}ms "
               f"{dev['stats']['last_frame_bytes']}B")
 
-        # stop page rotation for deterministic assertions
-        http("/api/settings", "POST", json_body={"rotation_enabled": False})
+        # stop page rotation and reset display transforms/anti-burn for deterministic assertions
+        # (earlier manual/UI use may have left flip or anti-burn on; cleanup restores these)
+        http("/api/settings", "POST", json_body={"rotation_enabled": False, "anti_burn": False})
+        http(f"/api/devices/{dev_id}/settings", "POST", json_body={
+            "flip": 0, "mirror_h": False, "mirror_v": False, "orientation": "landscape",
+            "brightness": 100})
 
         # ----------------------------------------------------------------
         log("\n== 2. 四个默认页面切换 + 真机画面 ==")
@@ -225,36 +229,54 @@ def main():
             "name": "real-static-page", "layout": "real-static", "duration": 5, "enabled": True})
         created_pages.append(res["page"]["id"])
         http(f"/api/devices/{dev_id}/page", "POST", json_body={"page_id": res["page"]["id"]})
-        time.sleep(0.8)
-        p0 = preview_png(dev_id)
-        s0 = simulated_png(dev_id, flip=0)
+
+        def wait_preview_matches(timeout=6.0, **sim_params):
+            """Wait until the device preview equals the simulated panel (USB frames are async)."""
+            end = time.time() + timeout
+            last_p = last_s = None
+            while time.time() < end:
+                last_p = preview_png(dev_id)
+                last_s = simulated_png(dev_id, **sim_params)
+                if _same(last_p, last_s):
+                    break
+                time.sleep(0.25)
+            return last_p, last_s
+
+        p0, s0 = wait_preview_matches(flip=0)
         check("device preview == simulated panel (flip=0)", _same(p0, s0),
               f"diff={_diff(p0, s0)}")
         p0.save(os.path.join(OUT_DIR, "static-normal.png"))
 
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"flip": 1})
-        time.sleep(0.9)
-        p1 = preview_png(dev_id)
-        s1 = simulated_png(dev_id, flip=1)
+        p1, s1 = wait_preview_matches(flip=1)
         check("flip=1: device preview == simulated (180°)", _same(p1, s1), f"diff={_diff(p1, s1)}")
         check("flip=1 preview is 180° rotation of flip=0", _same(_rot180(p0), p1), "")
         p1.save(os.path.join(OUT_DIR, "static-flip180.png"))
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"flip": 0})
 
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"mirror_h": True})
-        time.sleep(0.9)
-        pm = preview_png(dev_id)
-        sm = simulated_png(dev_id, mirror_h=1)
+        pm, sm = wait_preview_matches(mirror_h=1)
         check("mirror_h: device preview == simulated mirrored", _same(pm, sm) and not _same(pm, p0),
               f"diff={_diff(pm, sm)}")
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"mirror_h": False})
 
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"brightness": 50})
-        time.sleep(0.9)
-        pd = preview_png(dev_id)
+        pd = None
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            pd = preview_png(dev_id)
+            if _mean(pd) < _mean(p0) * 0.7:
+                break
+            time.sleep(0.25)
         check("brightness 50% darkens the device preview", _mean(pd) < _mean(p0) * 0.7,
               f"mean {_mean(p0):.1f} -> {_mean(pd):.1f}")
         http(f"/api/devices/{dev_id}/settings", "POST", json_body={"brightness": 100})
+        # wait for brightness restore before the next step
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            time.sleep(0.25)
+            if _mean(preview_png(dev_id)) >= _mean(p0) * 0.85:
+                break
 
         # portrait layout (80x160) rendered + rotated to the native 160x80 panel
         portrait_layout = {
@@ -272,10 +294,20 @@ def main():
             "name": "real-static-portrait-page", "layout": "real-static-portrait", "duration": 5, "enabled": True})
         created_pages.append(res["page"]["id"])
         http(f"/api/devices/{dev_id}/page", "POST", json_body={"page_id": res["page"]["id"]})
-        time.sleep(0.9)
-        pp = preview_png(dev_id)
-        sp = simulated_png(dev_id)
-        check("portrait layout rotates to 160x80 and matches simulated", pp.size == (640, 320) and _same(pp, sp),
+        # wait until the portrait frame replaces the previous static frame (USB ACK can occasionally be slow)
+        prev_hash = hashlib.sha1(p0.tobytes()).hexdigest()
+        pp, sp = None, None
+        portrait_ok = False
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            pp = preview_png(dev_id)
+            sp = simulated_png(dev_id)
+            if (pp.size == (640, 320) and _same(pp, sp)
+                    and hashlib.sha1(pp.tobytes()).hexdigest() != prev_hash):
+                portrait_ok = True
+                break
+            time.sleep(0.25)
+        check("portrait layout rotates to 160x80 and matches simulated", portrait_ok,
               f"size={pp.size} diff={_diff(pp, sp)}")
         pp.save(os.path.join(OUT_DIR, "static-portrait.png"))
 

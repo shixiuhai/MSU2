@@ -159,10 +159,12 @@ class Store:
     def _load_or_seed(self) -> None:
         with self.lock:
             existing = [f for f in os.listdir(self.layouts_dir) if f.endswith(".json")]
+            has_state = os.path.exists(self.state_path)
+            fresh = not existing and not has_state
             if not existing:
                 for layout in D.SEED_LAYOUTS:
                     self._write_layout_file(layout["id"], validate_layout(copy.deepcopy(layout)))
-            if os.path.exists(self.state_path):
+            if has_state:
                 try:
                     with open(self.state_path, "r", encoding="utf-8") as f:
                         self.state = json.load(f)
@@ -182,7 +184,45 @@ class Store:
             # ensure at least one page + layout exist
             if not st["pages"]:
                 st["pages"] = copy.deepcopy(D.SEED_PAGES)
+            if not fresh:
+                try:
+                    rev = int(st.get("defaults_rev") or 1)
+                except Exception:
+                    rev = 1
+                if rev < D.DEFAULTS_REV:
+                    if rev < 2:
+                        self._apply_defaults_v2(st)
+                    st["defaults_rev"] = D.DEFAULTS_REV
+            else:
+                st["defaults_rev"] = D.DEFAULTS_REV
             self.save_state()
+
+    def _apply_defaults_v2(self, st: dict) -> None:
+        """Add the v2.2 default rotation layouts/pages to an existing data dir.
+
+        Only adds what is missing: never overwrites existing layouts or user pages,
+        and skips a new page when an existing page already uses the same id, name
+        or layout (e.g. a user copy of「主机信息」).
+        """
+        for layout in D.SEED_LAYOUTS_V2_ADDITIONS:
+            path = self._layout_path(layout["id"])
+            if not os.path.exists(path):
+                try:
+                    self._write_layout_file(layout["id"], validate_layout(copy.deepcopy(layout)))
+                except Exception:
+                    continue
+        pages = st.setdefault("pages", [])
+        ids = {str(p.get("id")) for p in pages}
+        names = {str(p.get("name") or "").strip() for p in pages}
+        layouts = {str(p.get("layout")) for p in pages}
+        for pg in D.SEED_PAGES_V2_ADDITIONS:
+            if pg["id"] in ids or pg["name"].strip() in names or pg["layout"] in layouts:
+                continue
+            new_pg = copy.deepcopy(pg)
+            pages.append(new_pg)
+            ids.add(new_pg["id"])
+            names.add(new_pg["name"].strip())
+            layouts.add(new_pg["layout"])
 
     def save_state(self) -> None:
         with self.lock:
@@ -305,6 +345,7 @@ class Store:
         return out
 
     def restore_trash(self, trash_id: str) -> dict:
+        """Restore a soft-deleted layout; appends -2/-3 if its id is taken again."""
         with self.lock:
             path = self._trash_path(trash_id)
             if not os.path.exists(path):
@@ -332,6 +373,7 @@ class Store:
             return saved
 
     def purge_trash(self, trash_id: str) -> bool:
+        """Permanently remove one trash entry (does not touch live layouts)."""
         with self.lock:
             path = self._trash_path(trash_id)
             if os.path.exists(path):
@@ -541,6 +583,9 @@ class Store:
             for ds in self.state.get("device_settings", {}).values():
                 if ds.get("active_page") == page_id:
                     ds["active_page"] = new[0]["id"] if new else None
+            # deleting the pinned page clears the pin (rotation stays off until the user resumes it)
+            if self.state.get("settings", {}).get("pinned_page") == page_id:
+                self.state["settings"]["pinned_page"] = ""
             self.save_state()
             return True
 
@@ -573,7 +618,7 @@ class Store:
                         pass
                 elif k in ("rotation_enabled", "anti_burn"):
                     cur[k] = bool(v)
-                elif k in ("ping_host", "weather_city", "web_token", "portrait_rotate"):
+                elif k in ("ping_host", "weather_city", "web_token", "portrait_rotate", "pinned_page"):
                     cur[k] = str(v or "")[:120]
             self.state["settings"] = cur
             self.save_state()
@@ -654,6 +699,9 @@ class Store:
             if found is None:
                 return None
             self.state["media"] = rest
+            for pl in self.state.get("playlists", []):
+                if media_id in (pl.get("media_ids") or []):
+                    pl["media_ids"] = [m for m in pl["media_ids"] if m != media_id]
             self.save_state()
             path = os.path.join(self.media_dir, found.get("file", ""))
             if found.get("file") and os.path.exists(path):
@@ -667,6 +715,85 @@ class Store:
         return os.path.join(self.media_dir, entry.get("file", ""))
 
     # ------------------------------------------------------------------
+    # media playlists (saved, persistent; used by 循环列表播放)
+    # ------------------------------------------------------------------
+    def _clean_playlist(self, data: dict, playlist_id: Optional[str] = None) -> dict:
+        """Normalize a playlist payload (dedupe media ids, clamp interval/fps/fit)."""
+        pid = str(playlist_id or data.get("id") or "")
+        pid = _slug(pid, f"pl-{uuid.uuid4().hex[:6]}")
+        name = str(data.get("name") or "播放列表").strip()[:60] or "播放列表"
+        ids: list[str] = []
+        for x in (data.get("media_ids") or []):
+            sid = str(x)
+            if sid and sid not in ids:
+                ids.append(sid)
+        try:
+            interval = float(data.get("interval", 3.0))
+        except Exception:
+            interval = 3.0
+        interval = max(0.3, min(3600.0, interval))
+        try:
+            fps = int(float(data.get("fps", 12)))
+        except Exception:
+            fps = 12
+        fps = max(1, min(30, fps))
+        fit = data.get("fit") if data.get("fit") in ("contain", "cover", "stretch") else "contain"
+        return {
+            "id": pid, "name": name, "media_ids": ids, "interval": interval,
+            "fps": fps, "loop": bool(data.get("loop", True)), "fit": fit,
+            "updated": time.time(),
+        }
+
+    def list_playlists(self) -> list[dict]:
+        with self.lock:
+            return copy.deepcopy(self.state.get("playlists", []))
+
+    def get_playlist(self, playlist_id: str) -> Optional[dict]:
+        for pl in self.list_playlists():
+            if pl.get("id") == playlist_id:
+                return pl
+        return None
+
+    def add_playlist(self, data: dict) -> dict:
+        """Create a playlist; generated ids never collide with existing ones."""
+        with self.lock:
+            items = self.state.setdefault("playlists", [])
+            pl = self._clean_playlist(data or {})
+            while any(x.get("id") == pl["id"] for x in items):
+                pl["id"] = f"pl-{uuid.uuid4().hex[:6]}"
+            pl["created"] = time.time()
+            items.append(pl)
+            self.save_state()
+            return copy.deepcopy(pl)
+
+    def update_playlist(self, playlist_id: str, patch: dict) -> dict:
+        """Patch name / media_ids / loop / interval / fps / fit of a saved playlist."""
+        with self.lock:
+            items = self.state.setdefault("playlists", [])
+            for i, cur in enumerate(items):
+                if cur.get("id") == playlist_id:
+                    merged = dict(cur)
+                    merged.update(patch or {})
+                    merged["id"] = playlist_id
+                    pl = self._clean_playlist(merged, playlist_id)
+                    pl["created"] = cur.get("created", pl["updated"])
+                    items[i] = pl
+                    self.save_state()
+                    return copy.deepcopy(pl)
+        raise KeyError(playlist_id)
+
+    def delete_playlist(self, playlist_id: str) -> bool:
+        """Delete a playlist only; the referenced media files stay in the library."""
+        with self.lock:
+            items = self.state.get("playlists", [])
+            new = [p for p in items if p.get("id") != playlist_id]
+            if len(new) == len(items):
+                return False
+            self.state["playlists"] = new
+            self.save_state()
+            return True
+
+    # ------------------------------------------------------------------
     def snapshot(self) -> dict:
         with self.lock:
             return {
@@ -674,5 +801,6 @@ class Store:
                 "pages": self.list_pages(),
                 "settings": self.get_settings(),
                 "media": self.list_media(),
+                "playlists": self.list_playlists(),
                 "data_dir": self.data_dir,
             }

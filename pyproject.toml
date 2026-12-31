@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "msu2-web"
-version = "2.1.0"
+version = "2.3.0"
 description = "Web console for MSU2 / MSU2_MINI USB screens: layouts, media and system dashboard"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -721,14 +721,255 @@ L_PHOTO_PORTRAIT = {
     ],
 }
 
-# seed layouts (written to data/layouts on first start)
-SEED_LAYOUTS = [L_OVERVIEW, L_OVERVIEW_PORTRAIT, L_PROCESS_CPU, L_PROCESS_MEM,
-                L_DISK_NET, L_PROCESS_CPU_PORTRAIT, L_PROCESS_MEM_PORTRAIT]
+# ---- v2.3: portrait counterparts for every landscape template ------------
 
-# extra presets offered in the editor's template picker
+L_DISK_NET_PORTRAIT = {
+    "id": "disk-net-portrait", "name": "磁盘与网络（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="DISK · NET  {time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("disks", "list", 2, 14, 76, 56, source="disks", top_n=3, font_size=8, header=False,
+           color=TEXT, accent_color=AMBER),
+        _w("dr", "metric", 2, 72, 76, 17, metric="disk_read", label="R", color=AMBER,
+           font_size=9, show_bar=False),
+        _w("dw", "metric", 2, 90, 76, 17, metric="disk_write", label="W", color=ORANGE,
+           font_size=9, show_bar=False),
+        _w("nd", "metric", 2, 108, 76, 22, metric="net_down", label="↓", color=VIOLET,
+           font_size=11, show_bar=False),
+        _w("nu", "metric", 2, 132, 76, 22, metric="net_up", label="↑", color=PINK,
+           font_size=11, show_bar=False),
+    ],
+}
+
+L_STORAGE_PORTRAIT = {
+    "id": "storage-portrait", "name": "存储监控（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="STORAGE  {time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("disks", "list", 2, 14, 76, 66, source="disks", top_n=4, font_size=8, header=False,
+           color=TEXT, accent_color=AMBER),
+        _w("disk", "metric", 2, 84, 76, 20, metric="disk", label="DISK", color=AMBER,
+           font_size=10, show_bar=True),
+        _w("dr", "metric", 2, 108, 76, 16, metric="disk_read", label="R", color=AMBER,
+           font_size=9, show_bar=False),
+        _w("dw", "metric", 2, 126, 76, 16, metric="disk_write", label="W", color=ORANGE,
+           font_size=9, show_bar=False),
+        _w("spark", "sparkline", 2, 144, 76, 14, metric="disk_read", color=AMBER, fill=True),
+    ],
+}
+
+L_PROCESS_COMPACT_PORTRAIT = {
+    "id": "process-compact-portrait", "name": "进程 + 概览（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="{time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("proc", "process", 2, 14, 76, 102, sort="cpu", top_n=6, font_size=8, header=False,
+           color=TEXT, accent_color=GREEN),
+        _w("cpu", "metric", 2, 118, 38, 18, metric="cpu", label="CPU", color=GREEN,
+           font_size=8, show_bar=False),
+        _w("mem", "metric", 40, 118, 38, 18, metric="mem", label="MEM", color=BLUE,
+           font_size=8, show_bar=False),
+        _w("temp", "metric", 2, 138, 38, 18, metric="temp", label="TMP", color=ORANGE,
+           font_size=8, show_bar=False),
+        _w("disk", "metric", 40, 138, 38, 18, metric="disk", label="DSK", color=AMBER,
+           font_size=8, show_bar=False),
+    ],
+}
+
+L_SERVER_TILES_PORTRAIT = {
+    "id": "server-tiles-portrait", "name": "服务器状态格（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="{time}", color=MUTED, font_size=8,
+           align="center"),
+    ] + [
+        w for i, (wid, metric, label, color) in enumerate([
+            ("cpu", "cpu", "CPU", GREEN), ("mem", "mem", "MEM", BLUE),
+            ("swap", "swap", "SWP", VIOLET), ("disk", "disk", "DSK", AMBER),
+            ("temp", "temp", "TMP", ORANGE), ("load", "load1", "LOAD", PINK),
+        ]) for w in (
+            _w(f"bg{i}", "rect", 2, 14 + i * 22, 76, 20, color="#131b28", radius=4),
+            _w(wid, "metric", 4, 15 + i * 22, 72, 18, metric=metric, label=label, color=color,
+               font_size=10, show_bar=(metric != "load1")),
+        )
+    ] + [
+        _w("host", "text", 2, 148, 76, 9, text="{hostname}", color=MUTED, font_size=7,
+           align="center"),
+    ],
+}
+
+L_LOAD_TEMP_PORTRAIT = {
+    "id": "load-temp-portrait", "name": "负载与温度（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="{time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("cap", "text", 2, 14, 46, 9, text="CPU TEMP", color=MUTED, font_size=7,
+           align="left"),
+        _w("temp", "metric", 2, 24, 76, 38, metric="temp", label="TMP", color=ORANGE,
+           font_size=24, show_label=False, show_bar=True),
+        _w("spark", "sparkline", 2, 66, 76, 28, metric="temp", color=ORANGE, fill=True),
+        _w("l1", "metric", 2, 98, 76, 15, metric="load1", label="LOAD1", color=BLUE,
+           font_size=9, show_bar=False),
+        _w("l5", "metric", 2, 114, 76, 15, metric="load5", label="LOAD5", color=VIOLET,
+           font_size=9, show_bar=False),
+        _w("l15", "metric", 2, 130, 76, 15, metric="load15", label="LOAD15", color=PINK,
+           font_size=9, show_bar=False),
+        _w("procs", "metric", 2, 146, 76, 12, metric="processes", label="PROC", color=TEAL,
+           font_size=8, show_bar=False),
+    ],
+}
+
+L_SENSORS_PORTRAIT = {
+    "id": "sensors-portrait", "name": "传感器清单（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="{time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("sensors", "list", 2, 14, 76, 84, source="sensors", top_n=6, font_size=8,
+           header=False, color=TEXT, accent_color=ORANGE),
+        _w("temp", "metric", 2, 100, 76, 20, metric="temp", label="TMP", color=ORANGE,
+           font_size=10, show_bar=True),
+        _w("load", "metric", 2, 122, 76, 16, metric="load1", label="LOAD", color=VIOLET,
+           font_size=9, show_bar=False),
+        _w("uptime", "metric", 2, 139, 76, 16, metric="uptime", label="UP", color=TEAL,
+           font_size=8, show_bar=False),
+    ],
+}
+
+L_DESK_CLOCK_PORTRAIT = {
+    "id": "desk-clock-portrait", "name": "桌面时钟（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("clock", "clock", 0, 8, 80, 36, format="%H:%M", color=TEXT, font_size=24,
+           align="center", family="mono", bold=True),
+        _w("date", "text", 2, 46, 76, 14, text="{date} {weekday}", color=MUTED, font_size=9,
+           align="center"),
+        _w("lunar", "text", 2, 60, 76, 12, text="{lunar_full}", color=MUTED, font_size=8,
+           align="center"),
+        _w("div", "rect", 10, 78, 60, 1, color="#1c2430"),
+        _w("weather", "text", 2, 86, 76, 14, text="{weather_city} {weather_desc}", color=BLUE,
+           font_size=9, align="center"),
+        _w("temp", "text", 2, 102, 76, 28, text="{weather_temp}", color=TEXT, font_size=22,
+           family="mono", bold=True, align="center"),
+        _w("range", "text", 2, 130, 76, 11, text="↑{weather_tmax} ↓{weather_tmin}", color=MUTED,
+           font_size=8, align="center"),
+        _w("uptime", "text", 2, 144, 76, 12, text="UP {uptime_h}", color=MUTED, font_size=8,
+           family="mono", align="center"),
+    ],
+}
+
+L_HOST_INFO_PORTRAIT = {
+    "id": "host-info-portrait", "name": "主机信息（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("host", "text", 2, 4, 76, 14, text="{hostname}", color=TEXT, font_size=9,
+           bold=True, align="center"),
+        _w("ip", "text", 2, 19, 76, 13, text="{ip}", color=TEAL, font_size=9, family="mono",
+           align="center"),
+        _w("div", "rect", 10, 34, 60, 1, color="#1c2430"),
+        _w("cpu", "metric", 2, 40, 76, 20, metric="cpu", label="CPU", color=GREEN,
+           font_size=10, show_bar=True),
+        _w("mem", "metric", 2, 62, 76, 20, metric="mem", label="MEM", color=BLUE,
+           font_size=10, show_bar=True),
+        _w("disk", "metric", 2, 84, 76, 20, metric="disk", label="DSK", color=AMBER,
+           font_size=10, show_bar=True),
+        _w("swap", "metric", 2, 106, 76, 20, metric="swap", label="SWP", color=VIOLET,
+           font_size=10, show_bar=True),
+        _w("temp", "metric", 2, 128, 76, 18, metric="temp", label="TMP", color=ORANGE,
+           font_size=9, show_bar=True),
+        _w("date", "text", 2, 149, 76, 9, text="{date} {weekday}", color=MUTED, font_size=7,
+           align="center"),
+    ],
+}
+
+L_MARQUEE_PORTRAIT = {
+    "id": "marquee-portrait", "name": "跑马灯（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("cap", "text", 2, 8, 76, 12, text="滚动公告", color=MUTED, font_size=8,
+           align="center"),
+        _w("clock", "clock", 0, 22, 80, 32, format="%H:%M", color=TEXT, font_size=20,
+           align="center", family="mono", bold=True),
+        _w("tl", "rect", 0, 62, 80, 1, color="#1c2430"),
+        _w("marquee", "marquee", 0, 66, 80, 28, text="MSU2 Web Console  ·  {hostname}  ·  {time}",
+           color=TEAL, font_size=13, speed=32),
+        _w("bl", "rect", 0, 98, 80, 1, color="#1c2430"),
+        _w("date", "text", 2, 110, 76, 12, text="{date} {weekday}", color=MUTED, font_size=9,
+           align="center"),
+        _w("host", "text", 2, 126, 76, 12, text="{hostname}", color=MUTED, font_size=8,
+           align="center"),
+        _w("stat", "text", 2, 140, 76, 12, text="CPU {cpu_s}  MEM {mem_s}", color=MUTED,
+           font_size=8, align="center"),
+    ],
+}
+
+L_WELCOME_PORTRAIT = {
+    "id": "welcome-portrait", "name": "欢迎屏（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("title", "text", 0, 6, 80, 30, text="MSU2", color=TEAL, font_size=24, family="mono",
+           bold=True, align="center"),
+        _w("sub", "text", 0, 36, 80, 10, text="Web Console", color=MUTED, font_size=8,
+           align="center"),
+        _w("host", "text", 2, 48, 76, 13, text="{hostname}", color=TEXT, font_size=9,
+           bold=True, align="center"),
+        _w("ip", "text", 2, 62, 76, 11, text="{ip}", color=BLUE, font_size=8, family="mono",
+           align="center"),
+        _w("qr", "qr", 12, 76, 56, 56, text="http://{ip}:8095", color="#ffffff"),
+        _w("date", "text", 2, 136, 76, 10, text="{date} {weekday}", color=MUTED, font_size=8,
+           align="center"),
+        _w("addr", "text", 2, 148, 76, 9, text="msu2-web :8095", color=MUTED, font_size=7,
+           family="mono", align="center"),
+    ],
+}
+
+L_MINIMAL_BAR_PORTRAIT = {
+    "id": "minimal-bar-portrait", "name": "极简进度条（竖屏）", "width": 80, "height": 160,
+    "background": "#000000",
+    "widgets": [
+        _w("hdr", "text", 2, 2, 76, 11, text="{time}", color=MUTED, font_size=8,
+           align="center"),
+        _w("cpu", "bar", 4, 16, 72, 28, metric="cpu", label="CPU", color=GREEN, show_value=True,
+           font_size=11),
+        _w("mem", "bar", 4, 48, 72, 28, metric="mem", label="MEM", color=BLUE, show_value=True,
+           font_size=11),
+        _w("disk", "bar", 4, 80, 72, 28, metric="disk", label="DISK", color=AMBER,
+           show_value=True, font_size=11),
+        _w("temp", "bar", 4, 112, 72, 24, metric="temp", label="TMP", color=ORANGE,
+           show_value=True, font_size=10),
+        _w("uptime", "text", 2, 140, 76, 11, text="UP {uptime_h}", color=MUTED, font_size=8,
+           family="mono", align="center"),
+        _w("load", "text", 2, 151, 76, 8, text="Load {load1:.2f}", color=MUTED, font_size=7,
+           family="mono", align="center"),
+    ],
+}
+
+# ---------------------------------------------------------------------------
+# seed layouts / default page rotation
+#
+# DEFAULTS_REV 记录默认内容的版本；老 data 目录启动时会按版本补齐新增的默认布局
+# 与页面（只新增，不覆盖用户已有内容，也不重复添加同名/同布局页面）。
+# ---------------------------------------------------------------------------
+DEFAULTS_REV = 2
+
+# layouts written to data/layouts on first start
+SEED_LAYOUTS_BASE = [L_OVERVIEW, L_OVERVIEW_PORTRAIT, L_PROCESS_CPU, L_PROCESS_MEM,
+                     L_DISK_NET, L_PROCESS_CPU_PORTRAIT, L_PROCESS_MEM_PORTRAIT]
+
+# v2.2: extra layouts used by the richer default rotation
+SEED_LAYOUTS_V2_ADDITIONS = [L_PERF_GAUGES, L_NETWORK, L_STORAGE, L_CPU_FOCUS,
+                             L_CLOCK, L_WEATHER, L_IP_QR, L_HOST_INFO]
+
+SEED_LAYOUTS = SEED_LAYOUTS_BASE + SEED_LAYOUTS_V2_ADDITIONS
+
+# extra presets offered in the editor's template picker (kept for compatibility)
 PRESET_LAYOUTS = [L_CLOCK, L_IP_QR, L_HOST_INFO, L_MARQUEE, L_WEATHER, L_GAUGE]
 
-SEED_PAGES = [
+SEED_PAGES_BASE = [
     {"id": "overview", "name": "主机总览", "layout": "overview", "duration": 5, "enabled": True},
     {"id": "process-cpu", "name": "进程榜 · CPU", "layout": "process-cpu", "duration": 5,
      "enabled": True},
@@ -737,6 +978,23 @@ SEED_PAGES = [
     {"id": "disk-net", "name": "磁盘与网络", "layout": "disk-net", "duration": 5,
      "enabled": True},
 ]
+
+# v2.2: 8 more pages for the out-of-the-box rotation (12 pages x 5 s = 60 s cycle)
+SEED_PAGES_V2_ADDITIONS = [
+    {"id": "perf-gauges", "name": "性能仪表盘", "layout": "perf-gauges", "duration": 5,
+     "enabled": True},
+    {"id": "network", "name": "网络监控", "layout": "network", "duration": 5, "enabled": True},
+    {"id": "storage", "name": "存储监控", "layout": "storage", "duration": 5, "enabled": True},
+    {"id": "cpu-focus", "name": "极简 CPU", "layout": "cpu-focus", "duration": 5,
+     "enabled": True},
+    {"id": "clock", "name": "大时钟", "layout": "clock", "duration": 5, "enabled": True},
+    {"id": "weather", "name": "天气", "layout": "weather", "duration": 5, "enabled": True},
+    {"id": "ip-qr", "name": "IP 二维码", "layout": "ip-qr", "duration": 5, "enabled": True},
+    {"id": "host-info", "name": "主机信息", "layout": "host-info", "duration": 5,
+     "enabled": True},
+]
+
+SEED_PAGES = SEED_PAGES_BASE + SEED_PAGES_V2_ADDITIONS
 
 DEFAULT_SETTINGS = {
     "refresh_interval": 1.0,
@@ -748,6 +1006,8 @@ DEFAULT_SETTINGS = {
     "weather_city": "",
     "web_token": "",
     "portrait_rotate": "cw",
+    # page id pinned by「固定」: while set, auto rotation is off and the device stays here
+    "pinned_page": "",
 }
 
 DEFAULT_TOUCH = {"click": "next_page", "double": "prev_page", "long": "flip"}
@@ -801,12 +1061,19 @@ TEMPLATES = [
     _tpl(L_PERF_PORTRAIT, "监控", "竖屏 7 项指标进度条"),
     _tpl(L_NETWORK_PORTRAIT, "监控", "竖屏上下行 + 双趋势 + IP/Ping"),
     _tpl(L_GAUGE_PORTRAIT, "监控", "竖屏 CPU/内存双仪表 + 磁盘"),
+    _tpl(L_DISK_NET_PORTRAIT, "监控", "竖屏挂载点 + 磁盘读写 + 网络上下行"),
+    _tpl(L_STORAGE_PORTRAIT, "监控", "竖屏磁盘清单 + 使用率 + 读写速率 + IO 趋势"),
+    _tpl(L_PROCESS_COMPACT_PORTRAIT, "监控", "竖屏 Top 6 进程 + CPU/内存/温度/磁盘"),
+    _tpl(L_SERVER_TILES_PORTRAIT, "监控", "竖屏 6 行状态格：CPU/内存/Swap/磁盘/温度/负载"),
+    _tpl(L_LOAD_TEMP_PORTRAIT, "监控", "竖屏温度大字 + 趋势 + Load 1/5/15"),
+    _tpl(L_SENSORS_PORTRAIT, "监控", "竖屏传感器列表 + 温度/负载/运行时长"),
     # ---- 时钟 ----
     _tpl(L_CLOCK, "时钟", "42 号大字时间 + 日期/农历/主机名"),
     _tpl(L_DESK_CLOCK, "时钟", "时间 + 日期农历 + 天气 + 运行时长"),
     _tpl(L_CALENDAR, "时钟", "日期大字 + 星期/农历 + 时间/主机信息"),
     _tpl(L_CLOCK_PORTRAIT, "时钟", "竖屏大字时间 + 日期 + 天气"),
     _tpl(L_CALENDAR_PORTRAIT, "时钟", "竖屏日期/星期/农历 + 时间"),
+    _tpl(L_DESK_CLOCK_PORTRAIT, "时钟", "竖屏时间 + 日期农历 + 天气 + 运行时长"),
     # ---- 信息 ----
     _tpl(L_IP_QR, "信息", "二维码 + 主机名/IP/访问地址"),
     _tpl(L_HOST_INFO, "信息", "主机名/IP/运行时长/内存/磁盘/日期"),
@@ -815,6 +1082,7 @@ TEMPLATES = [
     _tpl(L_WEATHER_PORTRAIT, "信息", "竖屏天气 + 时间日期"),
     _tpl(L_IP_QR_PORTRAIT, "信息", "竖屏二维码 + 主机名/IP + 时间"),
     _tpl(L_TERMINAL_PORTRAIT, "信息", "竖屏终端风格状态"),
+    _tpl(L_HOST_INFO_PORTRAIT, "信息", "竖屏主机名/IP + 五项指标 + 日期"),
     # ---- 展示 ----
     _tpl(L_MARQUEE, "展示", "整屏滚动文字"),
     _tpl(L_BULLETIN, "展示", "时间日期 + 滚动公告 + 天气/指标"),
@@ -822,10 +1090,13 @@ TEMPLATES = [
     _tpl(L_WELCOME, "展示", "MSU2 欢迎屏 + 主机名/IP/二维码"),
     _tpl(L_ANNOUNCEMENT_PORTRAIT, "展示", "竖屏时间 + 滚动公告 + 指标"),
     _tpl(L_PHOTO_PORTRAIT, "展示", "竖屏相框（媒体库图片）+ 时间"),
+    _tpl(L_MARQUEE_PORTRAIT, "展示", "竖屏时钟 + 滚动文字 + 日期/主机/指标"),
+    _tpl(L_WELCOME_PORTRAIT, "展示", "竖屏 MSU2 欢迎屏 + 主机名/IP/二维码"),
     # ---- 极简 ----
     _tpl(L_CPU_FOCUS, "极简", "CPU 大字 + 每核条 + 曲线 + 内存/温度/负载"),
     _tpl(L_MINIMAL_BAR, "极简", "CPU/内存/磁盘三条大进度条"),
     _tpl(L_CPU_FOCUS_PORTRAIT, "极简", "竖屏 CPU 大字 + 曲线 + 内存/磁盘/温度"),
+    _tpl(L_MINIMAL_BAR_PORTRAIT, "极简", "竖屏 CPU/内存/磁盘/温度四条进度条"),
 ]
 
 

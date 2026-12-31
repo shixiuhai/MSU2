@@ -30,7 +30,7 @@ from msu2_web.metrics import MetricsCollector
 log = logging.getLogger("msu2_web")
 
 TOUCH_ACTIONS = ["next_page", "prev_page", "flip", "toggle_play", "stop_playback",
-                 "next_media", "clear", "none"]
+                 "next_media", "toggle_rotation", "clear", "none"]
 TOUCH_GESTURES = ["click", "double", "long"]
 
 
@@ -462,22 +462,47 @@ class Service:
     # playback
     # ------------------------------------------------------------------
     def play(self, device_id: str, request: dict) -> dict:
+        """Start media playback.
+
+        ``request`` is either a single ``media_id``, a slideshow ``media_ids`` list,
+        or ``playlist_id`` (persisted playlist; its fit/loop/interval/fps act as
+        defaults). Any previous playback is stopped first; while playing, page
+        rotation is paused; stop/EOF resumes rotation via _stop_playback().
+        """
         with self.devices_lock:
             h = self.devices.get(device_id)
         if h is None:
             raise KeyError(device_id)
-        kind = request.get("kind") or "image"
-        if kind == "slideshow":
-            ids = [str(x) for x in (request.get("media_ids") or [])]
+        playlist_id = request.get("playlist_id")
+        playlist_name = None
+        if playlist_id:
+            pl = self.store.get_playlist(str(playlist_id))
+            if pl is None:
+                raise ValueError("playlist_id 不存在")
+            ids = [m for m in (pl.get("media_ids") or []) if self.store.get_media(m)]
             if not ids:
-                raise ValueError("slideshow 需要 media_ids")
+                raise ValueError("播放列表为空或媒体已删除")
+            kind = "slideshow"
+            playlist_id = pl["id"]
+            playlist_name = pl.get("name") or "播放列表"
+            request = dict(request)
+            request.setdefault("fit", pl.get("fit", "contain"))
+            request.setdefault("loop", pl.get("loop", True))
+            request.setdefault("interval", pl.get("interval", 3.0))
+            request.setdefault("fps", pl.get("fps", 12))
         else:
-            mid = request.get("media_id")
-            entry = self.store.get_media(mid) if mid else None
-            if entry is None:
-                raise ValueError("media_id 不存在")
-            ids = [mid]
-            kind = entry.get("type", "image")
+            kind = request.get("kind") or "image"
+            if kind == "slideshow":
+                ids = [str(x) for x in (request.get("media_ids") or []) if self.store.get_media(str(x))]
+                if not ids:
+                    raise ValueError("slideshow 需要 media_ids")
+            else:
+                mid = request.get("media_id")
+                entry = self.store.get_media(mid) if mid else None
+                if entry is None:
+                    raise ValueError("media_id 不存在")
+                ids = [mid]
+                kind = entry.get("type", "image")
         fit = request.get("fit", "contain")
         if fit not in ("contain", "cover", "stretch"):
             fit = "contain"
@@ -490,6 +515,9 @@ class Service:
             "fps": max(1, min(30, int(request.get("fps", 12) or 12))),
             "interval": max(0.3, min(3600.0, float(request.get("interval", 3.0) or 3.0))),
         }
+        if playlist_id:
+            req["playlist_id"] = playlist_id
+            req["playlist_name"] = playlist_name
         pb = md.Playback(self.library, req, canvas_size=canvas)
         with self.devices_lock:
             h.playback = pb
@@ -499,10 +527,11 @@ class Service:
         h.playback_thread = threading.Thread(target=self._playback_worker, args=(h, pb),
                                              name=f"play-{h.id}", daemon=True)
         h.playback_thread.start()
-        log.info("playback started on %s: kind=%s ids=%s", h.id, kind, ids)
+        log.info("playback started on %s: kind=%s playlist=%s ids=%s", h.id, kind, playlist_id, ids)
         return self.playback_state(h)
 
     def _stop_playback(self, h: DeviceHandle) -> None:
+        """Stop playback (if any) and restart the current page's rotation timer."""
         pb = h.playback
         if pb is not None:
             try:
@@ -514,10 +543,13 @@ class Service:
             h.paused = False
             h.playback_request = None
         if pb is not None:
+            # show the current dashboard page for a full duration before rotating on
+            h.page_since = time.monotonic()
             h.dirty.set()
-            log.info("playback stopped on %s", h.id)
+            log.info("playback stopped on %s (resume page rotation)", h.id)
 
     def playback_action(self, device_id: str, action: str) -> dict:
+        """Handle pause / resume / toggle / next / prev / stop from UI or touch."""
         with self.devices_lock:
             h = self.devices.get(device_id)
         if h is None:
@@ -532,30 +564,59 @@ class Service:
         elif action == "toggle":
             if h.playback is not None:
                 h.paused = not h.paused
+        elif action in ("next", "prev"):
+            pb = h.playback
+            if pb is not None:
+                pb.skip(1 if action == "next" else -1)
         else:
             raise ValueError(f"unknown action: {action}")
         return self.playback_state(h)
 
     def playback_state(self, h: DeviceHandle) -> dict:
+        """Snapshot for the UI progress bar: index/name/type/position/duration."""
         with self.devices_lock:
             pb = h.playback
             req = copy.deepcopy(h.playback_request or {})
             paused = h.paused
             err = h.playback_error
         if pb is None:
-            return {"active": False, "paused": False, "request": None, "error": err}
+            return {"active": False, "paused": False, "request": None, "error": err,
+                    "can_skip": False}
         ids = pb.media_ids
         entries = [self.store.get_media(i) for i in ids]
         entries = [e for e in entries if e]
+        index = pb.index if pb.kind == "slideshow" else 0
+        if pb.kind == "slideshow" and entries:
+            pending = getattr(pb, "_skip_to", None)
+            if pending is not None:
+                index = int(pending) % len(entries)
+        if entries and index >= len(entries):
+            index = 0
+        current = entries[index] if entries else None
         duration = None
-        if len(entries) == 1 and entries[0].get("duration"):
-            duration = entries[0]["duration"]
         position = None
-        if pb.kind == "video" and duration:
-            position = round(min(duration, pb.frames_sent / max(1, pb.fps)), 2)
+        if current:
+            ctype = current.get("type")
+            if ctype == "video" and current.get("duration"):
+                duration = current["duration"]
+                position = round(min(duration, pb.item_frames / max(1, pb.fps)), 2)
+            elif pb.kind == "slideshow":
+                duration = pb.interval
+                if not paused:
+                    position = round(min(duration, max(0.0, time.monotonic() - pb.item_started)), 2)
+            elif current.get("duration"):
+                duration = current["duration"]
+                if ctype == "gif":
+                    position = round(min(duration, max(0.0, time.monotonic() - pb.item_started)), 2)
         return {
             "active": True, "paused": paused, "kind": pb.kind, "title": pb.title,
             "media_ids": ids, "names": [e.get("name") for e in entries],
+            "index": index, "total": len(entries),
+            "current_id": current.get("id") if current else None,
+            "current_name": current.get("name") if current else None,
+            "current_type": current.get("type") if current else None,
+            "playlist_id": req.get("playlist_id"), "playlist_name": req.get("playlist_name"),
+            "can_skip": pb.kind == "slideshow" and len(entries) > 1,
             "loop": pb.loop, "fit": pb.fit, "fps": pb.fps, "interval": pb.interval,
             "frames": pb.frames_sent, "position": position, "duration": duration,
             "error": err or pb.error, "request": req,
@@ -615,8 +676,11 @@ class Service:
                 if h.playback is pb:
                     h.playback = None
                     h.paused = False
+                    h.playback_request = None
+            # resume the dashboard and give the current page its full duration
+            h.page_since = time.monotonic()
             h.dirty.set()
-            log.info("playback finished on %s", h.id)
+            log.info("playback finished on %s (resume page rotation)", h.id)
 
     # ------------------------------------------------------------------
     # touch button
@@ -679,6 +743,12 @@ class Service:
                 self.playback_action(h.id, "toggle")
             elif action == "stop_playback":
                 self.playback_action(h.id, "stop")
+            elif action == "next_media":
+                if h.playback is not None:
+                    self.playback_action(h.id, "next")
+            elif action == "toggle_rotation":
+                cur = bool(self.store.get_settings().get("rotation_enabled", True))
+                self.update_settings({"rotation_enabled": not cur})
             elif action == "clear":
                 self.clear_screen(h.id)
         except Exception as exc:
@@ -698,12 +768,62 @@ class Service:
         h.dirty.set()
 
     def update_settings(self, patch: dict) -> dict:
+        patch = dict(patch or {})
+        if patch.get("rotation_enabled") is True:
+            # resuming rotation (topbar switch / save settings / unpin) releases any pinned page
+            patch["pinned_page"] = ""
         s = self.store.update_settings(patch)
         self.metrics.set_extras(ping_host=s.get("ping_host"), weather_city=s.get("weather_city"))
         with self.devices_lock:
             for h in self.devices.values():
+                if "rotation_enabled" in patch and s.get("rotation_enabled"):
+                    # re-enabling rotation: give the current page a full duration
+                    h.page_since = time.monotonic()
                 h.dirty.set()
         return s
+
+    def pin_page(self, page_id: str, device_id: Optional[str] = None) -> dict:
+        """Pin a page: switch rotation off and show this page on the target device(s).
+
+        Pinning is global (like rotation_enabled); devices stay on ``page_id``
+        until pin_page is cleared by unpin_page() or by re-enabling rotation.
+        """
+        page = self.store.get_page(page_id)
+        if page is None:
+            raise KeyError(page_id)
+        with self.devices_lock:
+            targets = list(self.devices.values())
+            if device_id:
+                h = self.devices.get(device_id)
+                if h is None:
+                    raise KeyError(device_id)
+                targets = [h]
+            self.store.update_settings({"rotation_enabled": False, "pinned_page": page["id"]})
+            now = time.monotonic()
+            for h in targets:
+                self._stop_playback(h)
+                self.store.update_device_settings(h.id, {"active_page": page["id"]})
+                h.page_since = now
+                h.dirty.set()
+        log.info("page pinned: %s (%s) rotation disabled", page["id"], page.get("name"))
+        return {"pinned_page": page["id"], "rotation_enabled": False, "active_page": page["id"]}
+
+    def unpin_page(self, device_id: Optional[str] = None) -> dict:
+        """Clear the pin and resume automatic rotation from the current page."""
+        self.store.update_settings({"rotation_enabled": True, "pinned_page": ""})
+        with self.devices_lock:
+            targets = list(self.devices.values())
+            if device_id:
+                h = self.devices.get(device_id)
+                if h is None:
+                    raise KeyError(device_id)
+                targets = [h]
+            now = time.monotonic()
+            for h in targets:
+                h.page_since = now
+                h.dirty.set()
+        log.info("page unpinned: rotation resumed")
+        return {"pinned_page": "", "rotation_enabled": True}
 
     def update_device_settings(self, device_id: str, patch: dict) -> dict:
         with self.devices_lock:
@@ -738,6 +858,41 @@ class Service:
         if layout is None:
             return None
         return self.layout_preview_png(layout, scale=scale)
+
+    # ------------------------------------------------------------------
+    # weather / ping content configuration (used by weather & ping templates)
+    # ------------------------------------------------------------------
+    def weather_status(self) -> dict:
+        """Current weather + metadata/error for the content-config modal."""
+        return self.metrics.weather_status()
+
+    def search_weather(self, query: str) -> list[dict]:
+        """Return Open-Meteo geocoding candidates for the city search box."""
+        query = (query or "").strip()
+        if not query:
+            raise ValueError("缺少查询词")
+        return self.metrics.search_weather_candidates(query)
+
+    def refresh_weather(self, city: Optional[str] = None) -> dict:
+        """Persist weather_city (optional) and fetch weather synchronously."""
+        if city is not None:
+            self.update_settings({"weather_city": str(city).strip()})
+        status = self.metrics.refresh_weather()
+        with self.devices_lock:
+            for h in self.devices.values():
+                h.dirty.set()
+        return status
+
+    def ping_test(self, host: Optional[str] = None) -> dict:
+        """Run one ICMP ping; when ``host`` is given it is also saved to settings."""
+        target = (host if host is not None
+                  else self.store.get_settings().get("ping_host") or "").strip()
+        if not target:
+            raise ValueError("缺少 Ping 目标主机")
+        if host is not None:
+            self.update_settings({"ping_host": target})
+        ms = self.metrics.ping_host_once(target)
+        return {"host": target, "ok": ms is not None, "ms": ms}
 
     # ------------------------------------------------------------------
     # templates (built-in catalog + user-saved custom templates)
@@ -1121,12 +1276,14 @@ class Service:
         return {
             "app": {"name": APP_NAME, "version": __version__, "time": time.time(),
                     "started": self.started_at, "sim": self.sim_mode,
-                    "data_dir": self.data_dir, "serial_enabled": self.serial_enabled},
+                    "data_dir": self.data_dir, "serial_enabled": self.serial_enabled,
+                    "max_upload_mb": md.max_upload_bytes() // (1024 * 1024)},
             "devices": devices,
             "pages": snap["pages"],
             "layouts": snap["layouts"],
             "settings": snap["settings"],
             "media": snap["media"],
+            "playlists": snap.get("playlists", self.store.list_playlists()),
             "touch_actions": TOUCH_ACTIONS,
         }
 

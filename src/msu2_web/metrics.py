@@ -7,6 +7,7 @@ friendly types so the snapshot can be sent to the browser as-is.
 from __future__ import annotations
 
 import collections
+import copy
 import datetime as _dt
 import json
 import os
@@ -94,6 +95,8 @@ class MetricsCollector:
         self._last_ping = 0.0
         self._last_weather = 0.0
         self._weather_data: Optional[dict] = None
+        # meta: {city, resolved, label, lat, lon, ok, error, updated}
+        self._weather_meta: dict = {}
         self._weather_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -241,41 +244,168 @@ class MetricsCollector:
             pass
         return None
 
-    def _weather(self, city: str) -> Optional[dict]:
-        if not city:
+    # ---- weather (Open-Meteo geocoding + current/daily forecast) --------
+    @staticmethod
+    def _parse_latlon(query: str):
+        """Parse a literal "lat,lon" query (also accepts Chinese comma/space)."""
+        m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?)\s*$", query or "")
+        if not m:
             return None
+        lat, lon = float(m.group(1)), float(m.group(2))
+        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+            return lat, lon
+        return None
+
+    def _geocode(self, query: str, count: int = 6) -> list[dict]:
+        """Resolve a city name (or "lat,lon") to Open-Meteo geocoding candidates.
+
+        Tries the raw query first, then strips common Chinese admin suffixes
+        (省/市/区/县…) so "上海市" still resolves to 上海.
+        """
+        q = (query or "").strip()
+        if not q:
+            return []
+        ll = self._parse_latlon(q)
+        if ll:
+            lat, lon = ll
+            label = f"{lat:.3f}, {lon:.3f}"
+            return [{"name": label, "admin1": "", "country": "", "label": label,
+                     "lat": lat, "lon": lon, "timezone": ""}]
+        variants = [q]
+        stripped = re.sub(r"(特别行政区|自治区|自治州|省|市|区|县)$", "", q).strip()
+        if stripped and stripped != q:
+            variants.append(stripped)
+        tried = set()
+        for name in variants:
+            if not name or name in tried:
+                continue
+            tried.add(name)
+            try:
+                geo_url = ("https://geocoding-api.open-meteo.com/v1/search?"
+                           + urllib.parse.urlencode({"name": name, "count": count,
+                                                     "language": "zh", "format": "json"}))
+                with urllib.request.urlopen(geo_url, timeout=6) as r:
+                    geo = json.loads(r.read().decode("utf-8"))
+            except Exception:
+                continue
+            out = []
+            for g in (geo.get("results") or []):
+                gname = g.get("name") or name
+                parts = [gname]
+                if g.get("admin1") and g.get("admin1") != gname:
+                    parts.append(g["admin1"])
+                if g.get("country"):
+                    parts.append(g["country"])
+                out.append({
+                    "name": gname,
+                    "admin1": g.get("admin1") or "",
+                    "country": g.get("country") or "",
+                    "label": " · ".join(parts),
+                    "lat": g.get("latitude"), "lon": g.get("longitude"),
+                    "timezone": g.get("timezone") or "",
+                })
+            if out:
+                return out
+        return []
+
+    def search_weather_candidates(self, query: str) -> list[dict]:
+        """City search results shown as pickable chips in the config modal."""
+        return self._geocode(query, count=8)
+
+    def fetch_weather(self, city: str, lat=None, lon=None) -> dict:
+        """Fetch current weather for ``city``; raises ValueError/RuntimeError on failure."""
+        city = (city or "").strip()
+        if not city:
+            raise ValueError("未配置天气城市")
+        label = city
+        if lat is None or lon is None:
+            cands = self._geocode(city, count=1)
+            if not cands:
+                raise ValueError(f"未找到城市：{city}")
+            g = cands[0]
+            lat, lon, label = g["lat"], g["lon"], g["label"]
+            city = g["name"]
+        f_url = ("https://api.open-meteo.com/v1/forecast?"
+                 + urllib.parse.urlencode({
+                     "latitude": lat, "longitude": lon,
+                     "current": "temperature_2m,apparent_temperature,weather_code,relative_humidity_2m",
+                     "daily": "temperature_2m_max,temperature_2m_min",
+                     "timezone": "auto", "forecast_days": 1,
+                 }))
         try:
-            geo_url = ("https://geocoding-api.open-meteo.com/v1/search?"
-                       + urllib.parse.urlencode({"name": city, "count": 1, "language": "zh"}))
-            with urllib.request.urlopen(geo_url, timeout=5) as r:
-                geo = json.loads(r.read().decode("utf-8"))
-            results = geo.get("results") or []
-            if not results:
-                return None
-            g = results[0]
-            f_url = ("https://api.open-meteo.com/v1/forecast?"
-                     + urllib.parse.urlencode({
-                         "latitude": g["latitude"], "longitude": g["longitude"],
-                         "current": "temperature_2m,weather_code,relative_humidity_2m",
-                         "daily": "temperature_2m_max,temperature_2m_min",
-                         "timezone": "auto", "forecast_days": 1,
-                     }))
-            with urllib.request.urlopen(f_url, timeout=5) as r:
+            with urllib.request.urlopen(f_url, timeout=6) as r:
                 fx = json.loads(r.read().decode("utf-8"))
-            cur = fx.get("current") or {}
-            daily = fx.get("daily") or {}
-            code = int(cur.get("weather_code", -1))
-            return {
-                "city": g.get("name") or city,
-                "temp": cur.get("temperature_2m"),
-                "humidity": cur.get("relative_humidity_2m"),
-                "code": code,
-                "desc": WEATHER_CODES.get(code, ""),
-                "tmax": (daily.get("temperature_2m_max") or [None])[0],
-                "tmin": (daily.get("temperature_2m_min") or [None])[0],
-            }
+        except Exception as exc:
+            raise RuntimeError(f"天气接口请求失败：{exc}") from exc
+        cur = fx.get("current") or {}
+        daily = fx.get("daily") or {}
+        code = int(cur.get("weather_code", -1))
+        return {
+            "city": city,
+            "label": label,
+            "latitude": lat,
+            "longitude": lon,
+            "temp": cur.get("temperature_2m"),
+            "feels": cur.get("apparent_temperature"),
+            "humidity": cur.get("relative_humidity_2m"),
+            "code": code,
+            "desc": WEATHER_CODES.get(code, ""),
+            "tmax": (daily.get("temperature_2m_max") or [None])[0],
+            "tmin": (daily.get("temperature_2m_min") or [None])[0],
+            "updated": time.time(),
+            "source": "open-meteo",
+        }
+
+    def ping_host_once(self, host: str) -> Optional[float]:
+        """Run a single ICMP ping (used by the content-config test button)."""
+        return self._ping((host or "").strip())
+
+    def _weather(self, city: str) -> Optional[dict]:
+        """Best-effort fetch used by the periodic sample loop."""
+        try:
+            return self.fetch_weather(city)
         except Exception:
             return None
+
+    def refresh_weather(self) -> dict:
+        """Synchronously refresh weather for the configured city and update snapshot."""
+        with self._weather_lock:
+            target = (self.weather_city or "").strip()
+            if not target:
+                self._weather_data = None
+                self._weather_meta = {"city": "", "ok": False, "error": "", "updated": time.time()}
+            else:
+                try:
+                    w = self.fetch_weather(target)
+                    self._weather_data = w
+                    self._weather_meta = {
+                        "city": target, "resolved": w.get("city"), "label": w.get("label"),
+                        "lat": w.get("latitude"), "lon": w.get("longitude"),
+                        "ok": True, "error": "", "updated": w.get("updated") or time.time(),
+                    }
+                except Exception as exc:
+                    self._weather_meta = {
+                        "city": target, "ok": False, "error": str(exc), "updated": time.time(),
+                    }
+            self._last_weather = time.time()
+            with self.lock:
+                if isinstance(self.values, dict):
+                    self.values["weather"] = copy.deepcopy(self._weather_data)
+                    self.values["weather_meta"] = copy.deepcopy(self._weather_meta)
+            return self.weather_status()
+
+    def weather_status(self) -> dict:
+        """Weather data + last fetch metadata (ok/error/label/updated) for UI."""
+        with self.lock:
+            meta = copy.deepcopy(self._weather_meta)
+            return {
+                "city": self.weather_city,
+                "weather": copy.deepcopy(self._weather_data),
+                "meta": meta,
+                "ok": bool(meta.get("ok")) and self._weather_data is not None,
+                "error": meta.get("error", ""),
+                "updated": meta.get("updated"),
+            }
 
     def _now_playing(self) -> str:
         if not shutil.which("playerctl"):
@@ -365,9 +495,18 @@ class MetricsCollector:
         ping = self.values.get("ping")
         if self.weather_city and (now - self._last_weather) >= 600:
             self._last_weather = now
-            w = self._weather(self.weather_city)
-            if w is not None:
-                self._weather_data = w
+            try:
+                w_new = self.fetch_weather(self.weather_city)
+                self._weather_data = w_new
+                self._weather_meta = {
+                    "city": self.weather_city, "resolved": w_new.get("city"),
+                    "label": w_new.get("label"), "lat": w_new.get("latitude"),
+                    "lon": w_new.get("longitude"), "ok": True, "error": "",
+                    "updated": w_new.get("updated") or now,
+                }
+            except Exception as exc:
+                self._weather_meta = {"city": self.weather_city, "ok": False,
+                                      "error": str(exc), "updated": now}
         w = self._weather_data or {}
         data = {
             "ts": now,
@@ -408,6 +547,7 @@ class MetricsCollector:
             "ping": ping,
             "ping_host": self.ping_host,
             "weather": w or None,
+            "weather_meta": dict(self._weather_meta),
             "now_playing": self._now_playing(),
             "cpu_count_logical": os.cpu_count() or 0,
         }
@@ -435,8 +575,10 @@ class MetricsCollector:
         if ping_host is not None:
             self.ping_host = (ping_host or "").strip()
         if weather_city is not None:
-            if weather_city != self.weather_city:
-                self.weather_city = weather_city.strip()
+            new_city = (weather_city or "").strip()
+            if new_city != self.weather_city:
+                self.weather_city = new_city
                 self._last_weather = 0.0
-                if not self.weather_city:
-                    self._weather_data = None
+                self._weather_data = None
+                self._weather_meta = ({"city": new_city, "ok": False, "error": "", "updated": time.time()}
+                                      if new_city else {})

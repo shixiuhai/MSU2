@@ -199,6 +199,8 @@ const S = {
   logs: null,
   dockObjUrl: null,
   dockCollapsed: localStorage.getItem("msu2_dock_collapsed") === "1",
+  dockPos: (() => { try { return JSON.parse(localStorage.getItem("msu2_dock_pos") || "null"); } catch (e) { return null; } })(),
+  dockSuppressClick: false,
   settingsPreview: null,
 };
 
@@ -330,6 +332,100 @@ function renderHeader() {
     foot.innerHTML = `<div class="foot-line">v${esc(app.version || "")} · ${app.sim ? "SIM" : "USB"} · 8095</div>`
       + `<div class="foot-line">${esc(app.data_dir || "")}</div>`;
   }
+  updateRotToggle();
+}
+
+// Topbar pill reflecting settings.rotation_enabled; clicking it toggles rotation
+// without navigating away (works on every view).
+function updateRotToggle() {
+  const btn = $("#rotToggle");
+  if (!btn) return;
+  const settings = (S.state && S.state.settings) || {};
+  const on = !!settings.rotation_enabled;
+  const pinned = settings.pinned_page || "";
+  btn.className = "pill rot-toggle" + (pinned ? " lock" : on ? " ok" : "");
+  const txt = $("#rotToggleText");
+  if (txt) txt.textContent = pinned ? "已固定" : (on ? "轮播 开" : "轮播 关");
+  btn.title = pinned ? `已固定页面「${pageName(pinned)}」（点击恢复自动轮播）`
+    : (on ? "自动轮播已开启（点击暂停）" : "自动轮播已暂停（点击开启）");
+}
+
+function clampDockPos(pos) {
+  const dock = $("#screenDock");
+  if (!dock || !pos) return null;
+  const w = dock.offsetWidth || 250;
+  const h = dock.offsetHeight || 200;
+  const maxX = Math.max(4, window.innerWidth - w - 4);
+  const maxY = Math.max(4, window.innerHeight - h - 4);
+  return { left: clamp(Math.round(pos.left), 4, maxX), top: clamp(Math.round(pos.top), 4, maxY) };
+}
+
+// Virtual-screen dock is anchored bottom-left in CSS by default; once the user
+// drags it we store {left, top} in localStorage (msu2_dock_pos) and apply it here.
+function applyDockPos() {
+  const dock = $("#screenDock");
+  if (!dock) return;
+  if (S.dockPos && typeof S.dockPos.left === "number" && typeof S.dockPos.top === "number") {
+    const p = clampDockPos(S.dockPos);
+    dock.style.left = p.left + "px";
+    dock.style.top = p.top + "px";
+    dock.style.right = "auto";
+    dock.style.bottom = "auto";
+  } else {
+    dock.style.left = "";
+    dock.style.top = "";
+    dock.style.right = "";
+    dock.style.bottom = "";
+  }
+}
+
+// Pointer-based drag for the dock header: 4px threshold distinguishes a click
+// (collapse/expand) from a drag, clamps inside the viewport, persists position;
+// double-click clears the stored position back to bottom-left.
+function bindDockDrag(head) {
+  if (!head || head.dataset.dragBound === "1") return;
+  head.dataset.dragBound = "1";
+  let drag = null;
+  head.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const dock = $("#screenDock");
+    if (!dock) return;
+    const rc = dock.getBoundingClientRect();
+    drag = { startX: e.clientX, startY: e.clientY, offX: e.clientX - rc.left, offY: e.clientY - rc.top, moved: false };
+    try { head.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  });
+  head.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.startX, dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    const dock = $("#screenDock");
+    if (!dock) return;
+    dock.classList.add("dragging");
+    S.dockPos = clampDockPos({ left: e.clientX - drag.offX, top: e.clientY - drag.offY });
+    applyDockPos();
+  });
+  const end = (e) => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    const dock = $("#screenDock");
+    if (dock) dock.classList.remove("dragging");
+    try { head.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    if (moved) {
+      S.dockSuppressClick = true;
+      setTimeout(() => { S.dockSuppressClick = false; }, 60);
+      try { localStorage.setItem("msu2_dock_pos", JSON.stringify(S.dockPos)); } catch (err2) { /* ignore */ }
+    }
+  };
+  head.addEventListener("pointerup", end);
+  head.addEventListener("pointercancel", end);
+  head.addEventListener("dblclick", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    S.dockPos = null;
+    try { localStorage.removeItem("msu2_dock_pos"); } catch (err) { /* ignore */ }
+    applyDockPos();
+  });
 }
 
 function ensureDock() {
@@ -337,11 +433,13 @@ function ensureDock() {
   const el = document.createElement("div");
   el.id = "screenDock";
   el.className = "screen-dock hidden";
-  el.innerHTML = `<div class="dock-head" data-action="dock-toggle"><span class="dock-title">虚拟屏幕</span>`
-    + `<span class="badge" id="dockBadge"></span></div>`
+  el.innerHTML = `<div class="dock-head" data-action="dock-toggle" title="拖动移动 · 点击折叠 · 双击复位">`
+    + `<span class="dock-title">虚拟屏幕</span><span class="badge" id="dockBadge"></span></div>`
     + `<div class="dock-body"><div class="dock-screen"><img id="dockImg" alt="虚拟屏幕"></div>`
     + `<div class="dock-foot" id="dockFoot"></div></div>`;
   document.body.appendChild(el);
+  bindDockDrag(el.querySelector(".dock-head"));
+  applyDockPos();
 }
 
 /** URL for the "what the real panel shows" simulation (live data + transforms). */
@@ -368,6 +466,7 @@ function refreshDock(overrides) {
   if (S.view === "dashboard" || S.view === "editor" || !dev) { dock.classList.add("hidden"); return; }
   dock.classList.remove("hidden");
   dock.classList.toggle("collapsed", S.dockCollapsed);
+  applyDockPos();
   const badge = $("#dockBadge");
   const ds = dev.settings || {};
   const tags = [];
@@ -403,6 +502,32 @@ function switchView(name) {
 /* ======================================================================
  * 5. dashboard view
  * ==================================================================== */
+// Shared playback progress bar used on dashboard + media library: title,
+// playlist index (2 / 5), current item, elapsed/duration, prev/next (playlists)
+// and pause/resume + stop (which returns to page rotation).
+function playbackBarHtml(pb) {
+  if (!pb || !pb.active) return "";
+  let pct = 0;
+  if (pb.duration && pb.position != null) pct = clamp(pb.position / Math.max(0.01, pb.duration) * 100, 0, 100);
+  const kindLabel = pb.playlist_name ? "播放列表" : ({ slideshow: "幻灯片", image: "图片", gif: "GIF", video: "视频" }[pb.kind] || pb.kind);
+  const title = pb.playlist_name ? `正在播放：${pb.playlist_name}` : `正在播放：${pb.title || pb.current_name || ""}`;
+  const idx = (pb.total || 0) > 1 ? `<span class="badge">${(pb.index || 0) + 1} / ${pb.total}</span>` : "";
+  const cur = (pb.total || 0) > 1 && pb.current_name ? `<span class="pb-cur" title="${esc(pb.current_name)}">${esc(pb.current_name)}</span>` : "";
+  const timeTxt = pb.duration ? `<span class="mono small">${Number(pb.position || 0).toFixed(1)} / ${Number(pb.duration).toFixed(1)}s</span>` : "";
+  const progress = pb.duration ? `<div class="progress"><i style="width:${pct}%"></i></div>` : "";
+  const skip = pb.can_skip
+    ? `<button class="btn sm" data-action="pb-prev" title="上一项">⏮ 上一项</button><button class="btn sm" data-action="pb-next" title="下一项">下一项 ⏭</button>`
+    : "";
+  const badges = [pb.kind, pb.paused ? "已暂停" : "", pb.loop ? "循环" : "播完停止"].filter(Boolean).join(" · ");
+  return `<div class="playback-bar"><span class="pb-title">${esc(title)}</span>`
+    + `<span class="badge accent">${esc(kindLabel)}</span>${idx}${cur}`
+    + `<span class="badge">${esc(badges)}</span>${timeTxt}${progress}${skip}`
+    + `<button class="btn sm" data-action="pb-toggle">${pb.paused ? "▶ 继续" : "⏸ 暂停"}</button>`
+    + `<button class="btn sm danger" data-action="pb-stop">⏹ 停止并回轮播</button>`
+    + (pb.error ? `<span class="badge danger">${esc(pb.error)}</span>` : "")
+    + `</div>`;
+}
+
 function renderDashboard() {
   const root = $("#viewRoot");
   const dev = currentDevice();
@@ -514,15 +639,7 @@ function tickDashboard() {
   const pbar = $("#playbackBar");
   if (pbar) {
     const pb = dev.playback;
-    if (pb && pb.active) {
-      let pct = 0;
-      if (pb.duration && pb.position != null) pct = clamp(pb.position / pb.duration * 100, 0, 100);
-      pbar.innerHTML = `<div class="playback-bar"><span class="pb-title">正在播放：${esc(pb.title || "")}</span>`
-        + `<span class="badge">${esc(pb.kind)}${pb.paused ? " · 暂停" : ""}</span>`
-        + (pb.kind === "video" ? `<div class="progress"><i style="width:${pct}%"></i></div>` : "")
-        + `<button class="btn sm" data-action="pb-toggle">${pb.paused ? "继续" : "暂停"}</button>`
-        + `<button class="btn sm" data-action="pb-stop">停止</button></div>`;
-    } else { pbar.innerHTML = ""; }
+    pbar.innerHTML = (pb && pb.active) ? playbackBarHtml(pb) : "";
   }
 }
 
@@ -1349,6 +1466,7 @@ function renderProps() {
         <div class="btn-row">
           <button class="btn sm" data-open-templates>从模板新建</button>
           <button class="btn sm" data-save-template>另存为模板</button>
+          <button class="btn sm" data-open-content-config>内容配置</button>
           <button class="btn sm" data-open-trash>回收站</button>
         </div>
         <p class="insp-note">在画布上点选一个组件可编辑它的属性；点空白处回到布局属性。</p>
@@ -1372,6 +1490,7 @@ function renderProps() {
     el.querySelectorAll("[data-bg-swatch]").forEach((b) => { b.onclick = () => setBg(b.dataset.bgSwatch); });
     $$("[data-open-templates]", el).forEach((b) => { b.onclick = () => openTemplateLibrary(); });
     $$("[data-save-template]", el).forEach((b) => { b.onclick = () => openSaveTemplateModal(); });
+    $$("[data-open-content-config]", el).forEach((b) => { b.onclick = () => openContentConfig(S.layout.id, null); });
     $$("[data-open-trash]", el).forEach((b) => { b.onclick = () => openTrash(); });
     return;
   }
@@ -1394,6 +1513,30 @@ function renderProps() {
     </div>
     ${contentFields.length ? `<div class="prop-sec"><div class="prop-title">内容</div>${groupFieldsHtml(w, contentFields)}${w.type === "text" ? '<p class="insp-note">可用变量：<code>{hostname}</code> <code>{ip}</code> <code>{time}</code> <code>{date}</code> <code>{weekday}</code> <code>{lunar}</code> <code>{cpu_s}</code> <code>{mem_s}</code> <code>{swap_s}</code> <code>{disk_s}</code> <code>{temp_c}</code> <code>{net_down_h}</code> <code>{net_up_h}</code> <code>{uptime_h}</code> <code>{weather_temp}</code>，也可写格式如 <code>{load1:.2f}</code></p>' : ""}</div>` : ""}
     ${styleFields.length ? `<div class="prop-sec"><div class="prop-title">样式</div>${groupFieldsHtml(w, styleFields)}</div>` : ""}
+    ${(() => {
+      const blob = JSON.stringify(w);
+      const settings = (S.state && S.state.settings) || {};
+      const isWeather = (w.type === "text" || w.type === "marquee") && blob.includes("weather_");
+      const isPing = w.metric === "ping" || ((w.type === "text" || w.type === "marquee") && blob.includes("{ping"));
+      let extra = "";
+      if (isWeather) {
+        extra += `<div class="prop-sec"><div class="prop-title">数据配置 · 天气</div>
+          <div class="row" style="align-items:flex-end">
+            <div class="field" style="flex:1;margin:0;min-width:120px"><span>天气城市（全局）</span><input type="text" id="wWeatherCity" value="${esc(settings.weather_city || "")}" placeholder="例如：上海"></div>
+            <button class="btn sm primary" id="wWeatherSave">保存并刷新</button>
+          </div>
+          <div class="insp-note" id="wWeatherStatus">${esc(weatherStatusText(currentWeatherStatus()))}</div></div>`;
+      }
+      if (isPing) {
+        extra += `<div class="prop-sec"><div class="prop-title">数据配置 · Ping</div>
+          <div class="row" style="align-items:flex-end">
+            <div class="field" style="flex:1;margin:0;min-width:120px"><span>Ping 目标主机（全局）</span><input type="text" id="wPingHost" value="${esc(settings.ping_host || "")}" placeholder="例如：223.5.5.5"></div>
+            <button class="btn sm" id="wPingSave">保存并测试</button>
+          </div>
+          <div class="insp-note" id="wPingStatus">${esc(settings.ping_host ? `当前目标：${settings.ping_host}` : "未配置 Ping 目标")}</div></div>`;
+      }
+      return extra;
+    })()}
     <div class="prop-sec">
       <label class="toggle-row"><span>隐藏组件（不渲染，仍保留在布局中）</span><input type="checkbox" data-prop="hidden" ${w.hidden ? "checked" : ""}></label>
       <div class="btn-row" style="margin-top:8px">
@@ -1440,6 +1583,35 @@ function renderProps() {
     };
   });
   el.querySelectorAll("[data-wact]").forEach((b) => { b.onclick = () => widgetAction(b.dataset.wact); });
+  const wWeatherSave = el.querySelector("#wWeatherSave");
+  if (wWeatherSave) wWeatherSave.onclick = async () => {
+    const inp = el.querySelector("#wWeatherCity");
+    const stEl = el.querySelector("#wWeatherStatus");
+    const city = inp ? inp.value.trim() : "";
+    if (stEl) stEl.textContent = "正在获取天气…";
+    try {
+      const r = await performWeatherRefresh(city);
+      if (stEl) stEl.textContent = weatherStatusText(r);
+      toast(r.weather ? `天气已更新：${r.weather.city || city} ${r.weather.desc || ""}`.trim()
+        : (r.city ? `天气获取失败：${r.error || "请检查城市名或网络"}` : "已清除天气城市"), !r.weather && !!r.city);
+      await loadState();
+      schedulePreview(30);
+    } catch (e) { if (stEl) stEl.textContent = "获取失败：" + e.message; toast(e.message, true); }
+  };
+  const wPingSave = el.querySelector("#wPingSave");
+  if (wPingSave) wPingSave.onclick = async () => {
+    const inp = el.querySelector("#wPingHost");
+    const stEl = el.querySelector("#wPingStatus");
+    const host = inp ? inp.value.trim() : "";
+    if (stEl) stEl.textContent = host ? "测试中…" : "已清除";
+    try {
+      const r = await performPingTest(host);
+      if (stEl) stEl.textContent = host ? (r.ok ? `${r.host}：${r.ms} ms（已保存）` : `${r.host}：不可达（已保存）`) : "未配置 Ping 目标";
+      if (host) toast(r.ok ? `Ping ${r.host}: ${r.ms} ms` : `Ping ${r.host} 不可达`, !r.ok);
+      await loadState();
+      schedulePreview(30);
+    } catch (e) { if (stEl) stEl.textContent = "测试失败：" + e.message; toast(e.message, true); }
+  };
 }
 
 function applyWidgetProp(w, key, val) {
@@ -1655,6 +1827,7 @@ function renderTemplateLibrary() {
       <div class="tpl-toolbar">
         <div class="tpl-cats" id="tplCats">${cats.map((c) => `<button class="chip ${S.tplFilter === c ? "active" : ""}" data-tplcat="${esc(c)}">${esc(c)}</button>`).join("")}</div>
         <input type="search" id="tplSearch" class="tpl-search" placeholder="搜索模板名称 / 描述…" value="${esc(S.tplQuery)}">
+        <button class="btn sm" data-open-content-config title="配置天气城市 / Ping / 图片等模板数据">内容配置</button>
         <button class="btn primary sm" data-save-template>＋ 当前布局另存为模板</button>
       </div>
     </div>
@@ -1675,7 +1848,19 @@ function renderTemplateLibrary() {
   if (search) search.oninput = () => { S.tplQuery = search.value; renderTemplateGrid(); };
   const saveBtn = m.querySelector("[data-save-template]");
   if (saveBtn) saveBtn.onclick = () => openSaveTemplateModal();
+  const cfgBtn = m.querySelector("[data-open-content-config]");
+  if (cfgBtn) cfgBtn.onclick = () => { closeBigModal(); openContentConfig(null, "templates"); };
   renderTemplateGrid();
+}
+
+function templateConfigNeeds(t) {
+  const widgets = t.widgets || [];
+  const blob = JSON.stringify(widgets);
+  const needs = [];
+  if (blob.includes("weather_")) needs.push("天气");
+  if (widgets.some((w) => w.metric === "ping") || blob.includes("{ping")) needs.push("Ping");
+  if (widgets.some((w) => w.type === "image")) needs.push("图片");
+  return needs;
 }
 
 function renderTemplateGrid() {
@@ -1709,6 +1894,7 @@ function renderTemplateGrid() {
         <div class="tpl-meta">
           <span>${count} 个组件</span>${t.category && !t.builtin ? `<span>· ${esc(t.category)}</span>` : ""}
           ${t.usage ? `<span>· 已用于 ${t.usage} 个布局</span>` : ""}
+          ${(() => { const nd = templateConfigNeeds(t); return nd.length ? `<span class="tpl-need">· 需配置：${esc(nd.join(" / "))}</span>` : ""; })()}
         </div>
         <div class="tpl-card-actions">
           <button class="btn sm primary" data-tpl-use="${esc(t.id)}">用此模板新建</button>
@@ -1900,6 +2086,227 @@ async function openTrash() {
 
 
 /* ======================================================================
+ * 7b. 模板内容配置（天气 / Ping / 图片组件）
+ * ==================================================================== */
+// Human-readable one-line weather status from /api/weather or refresh result,
+// distinguishing "未配置" / stale error / live reading with update time.
+function weatherStatusText(st) {
+  if (!st) return "天气状态未知";
+  const w = st.weather;
+  if (w) {
+    const parts = [];
+    if (w.city) parts.push(w.city);
+    if (w.temp != null) parts.push(`${Math.round(w.temp)}°C`);
+    if (w.desc) parts.push(w.desc);
+    if (w.humidity != null) parts.push(`湿度 ${Math.round(w.humidity)}%`);
+    const upd = w.updated ? `（更新于 ${new Date(w.updated * 1000).toLocaleTimeString()}）` : "";
+    return "当前天气：" + parts.join(" · ") + upd;
+  }
+  if (st.city) {
+    const err = st.error || (st.meta && st.meta.error) || "未知错误";
+    return `已配置「${st.city}」，但天气获取失败：${err}`;
+  }
+  return "未配置天气城市（天气模板会显示「未配置天气」）";
+}
+
+function currentWeatherStatus() {
+  const settings = (S.state && S.state.settings) || {};
+  const m = S.metrics || {};
+  return {
+    city: settings.weather_city || "",
+    weather: m.weather || null,
+    meta: m.weather_meta || {},
+    error: (m.weather_meta && m.weather_meta.error) || "",
+  };
+}
+
+// Save city + fetch weather synchronously; updates cached settings/metrics so
+// every open preview (editor, template cards, dock) re-renders with real data.
+async function performWeatherRefresh(city) {
+  const r = await api("/api/weather/refresh", { method: "POST", json: { city } });
+  if (S.state) S.state.settings.weather_city = r.city || "";
+  try { await loadMetrics(); } catch (e) { /* ignore */ }
+  return r;
+}
+
+// Save ping target then run one ICMP ping; returns {host, ok, ms} for the modal.
+async function performPingTest(host) {
+  host = String(host || "").trim();
+  await api("/api/settings", { method: "POST", json: { ping_host: host } });
+  if (S.state) S.state.settings.ping_host = host;
+  const r = host ? await api("/api/ping/test", { method: "POST", json: { host } }) : { host: "", ok: false, ms: null };
+  try { await loadMetrics(); } catch (e) { /* ignore */ }
+  return r;
+}
+
+// Detect which content a layout needs configured: image widgets (media picker),
+// weather variables ({weather_*}) and ping metrics.
+function layoutConfigInfo(layout) {
+  const widgets = (layout && layout.widgets) || [];
+  const images = widgets.filter((w) => w.type === "image");
+  let weatherCount = 0, pingCount = 0;
+  widgets.forEach((w) => {
+    const blob = JSON.stringify(w);
+    if (blob.includes("weather_")) weatherCount++;
+    if (w.metric === "ping" || blob.includes("{ping")) pingCount++;
+  });
+  return { images, weatherCount, pingCount };
+}
+
+// Unified "模板内容配置" modal: weather city (search/save+refresh), ping target
+// (save+test) and image-widget media pickers for one layout. Reachable from
+// pages rows, editor layout props, template library, and settings; returnTo
+// restores the template library when opened from there.
+async function openContentConfig(layoutId, returnTo, page) {
+  let layout = null;
+  if (layoutId) {
+    try { layout = (await api("/api/layouts/" + encodeURIComponent(layoutId))).layout; }
+    catch (e) { toast("布局不存在", true); return; }
+  }
+  let wst;
+  try { wst = await api("/api/weather"); } catch (e) { wst = currentWeatherStatus(); }
+  const settings = (S.state && S.state.settings) || {};
+  const media = (S.state && S.state.media) || [];
+  const info = layoutConfigInfo(layout);
+  const m = $("#bigModal");
+  const imgRows = layout ? (info.images.length ? info.images.map((w) => `
+      <div class="cfg-row">
+        <span>图片组件 <code>${esc(w.id)}</code></span>
+        <select data-cfg-media="${esc(w.id)}">
+          <option value="">（未选择图片）</option>
+          ${media.map((md) => `<option value="${esc(md.id)}" ${md.id === w.media_id ? "selected" : ""}>${esc(md.name)}</option>`).join("")}
+        </select>
+      </div>`).join("") : '<div class="muted small">此布局没有图片组件。</div>') : "";
+  m.innerHTML = `<div class="big-modal cfg-modal" role="dialog" aria-label="模板内容配置">
+    <div class="tpl-head">
+      <div class="tpl-head-top">
+        <div><h2 class="tpl-title">模板内容配置</h2>
+        <p class="tpl-sub">天气、Ping、图片等模板需要的实时数据在这里统一配置；模板预览与页面都使用真实主机 / 天气数据，不会填入伪造的示例值。</p></div>
+        <button class="icon-btn" data-close-big title="关闭" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div class="tpl-body cfg-body">
+      <section class="cfg-section">
+        <div class="prop-title">天气（天气模板 / {weather_*} 变量）</div>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:1;margin:0;min-width:190px"><span>城市（中文 / 英文，或直接填「纬度,经度」）</span>
+            <input type="text" id="cfgWeatherCity" value="${esc(settings.weather_city || "")}" placeholder="例如：上海 / 北京 / 31.22,121.46"></div>
+          <button class="btn" id="cfgWeatherSearchBtn">搜索城市</button>
+          <button class="btn primary" id="cfgWeatherSaveBtn">保存并刷新天气</button>
+        </div>
+        <div id="cfgWeatherCandidates" class="cfg-candidates"></div>
+        <div class="cfg-status" id="cfgWeatherStatus">${esc(weatherStatusText(wst))}</div>
+      </section>
+      <section class="cfg-section">
+        <div class="prop-title">网络延迟（Ping 指标）</div>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:1;margin:0;min-width:190px"><span>Ping 目标主机（全局）</span>
+            <input type="text" id="cfgPingHost" value="${esc(settings.ping_host || "")}" placeholder="例如：223.5.5.5"></div>
+          <button class="btn" id="cfgPingTestBtn">保存并测试</button>
+        </div>
+        <div class="cfg-status" id="cfgPingStatus">${esc(settings.ping_host ? `当前目标：${settings.ping_host}` : "未配置 Ping 目标（Ping 指标会显示 N/A）")}</div>
+      </section>
+      ${layout ? `<section class="cfg-section">
+        <div class="prop-title">当前布局：${esc(layout.name || layout.id)}（${layout.width}×${layout.height}${page ? " · 页面「" + esc(page.name) + "」" : ""}）</div>
+        <div class="cfg-row"><span>天气字段</span><span class="muted">${info.weatherCount ? `${info.weatherCount} 个组件使用 {weather_*}（由上方城市驱动）` : "无"}</span></div>
+        <div class="cfg-row"><span>Ping 字段</span><span class="muted">${info.pingCount ? `${info.pingCount} 个组件使用 Ping（由上方目标驱动）` : "无"}</span></div>
+        <div class="prop-title" style="margin-top:10px">图片组件（图文海报 / 相框等）</div>
+        ${imgRows}
+      </section>` : ""}
+      <section class="cfg-section">
+        <div class="prop-title">无需配置的实时数据</div>
+        <p class="insp-note">主机名、IP、CPU / 内存 / Swap / 磁盘 / 温度 / 负载 / 网络速率 / 进程榜 / 时间日期 / 农历 / 传感器 / 磁盘列表等变量始终来自当前主机实时采样；模板库缩略图与编辑器预览也由实时数据渲染。</p>
+      </section>
+    </div>
+    <div class="tpl-foot">
+      <span class="muted small">修改后页面、模板预览与模板库缩略图会自动反映最新数据</span><span class="spacer"></span>
+      <button class="btn" id="cfgCloseBtn">关闭</button>
+    </div>
+  </div>`;
+  m.classList.remove("hidden");
+  const closeCfg = () => {
+    closeBigModal();
+    if (returnTo === "templates") openTemplateLibrary();
+  };
+  m.onclick = (e) => { if (e.target === m) closeCfg(); };
+  const closeBtn = m.querySelector("[data-close-big]");
+  if (closeBtn) closeBtn.onclick = closeCfg;
+  const footClose = m.querySelector("#cfgCloseBtn");
+  if (footClose) footClose.onclick = closeCfg;
+  const cityInp = m.querySelector("#cfgWeatherCity");
+  const statusEl = m.querySelector("#cfgWeatherStatus");
+  const candBox = m.querySelector("#cfgWeatherCandidates");
+  const applyWeather = async (city) => {
+    if (statusEl) statusEl.textContent = "正在获取天气…";
+    try {
+      const r = await performWeatherRefresh(city);
+      if (statusEl) statusEl.textContent = weatherStatusText(r);
+      if (r.weather) toast(`天气已更新：${r.weather.city || city} ${r.weather.desc || ""}`.trim());
+      else if (r.city) toast(`天气获取失败：${r.error || "请检查城市名或网络"}`, true);
+      else toast("已清除天气城市");
+      await loadState();
+      if (S.view === "editor" && S.layout) refreshEditorPreview();
+    } catch (e) {
+      if (statusEl) statusEl.textContent = "获取失败：" + e.message;
+      toast(e.message, true);
+    }
+  };
+  const searchBtn = m.querySelector("#cfgWeatherSearchBtn");
+  if (searchBtn) searchBtn.onclick = async () => {
+    const q = (cityInp && cityInp.value || "").trim();
+    if (!q) { toast("请输入城市名", true); return; }
+    if (candBox) candBox.innerHTML = '<span class="muted small">搜索中…</span>';
+    try {
+      const r = await api("/api/weather/search?q=" + encodeURIComponent(q));
+      const res = r.results || [];
+      if (candBox) {
+        candBox.innerHTML = res.length
+          ? res.map((c) => `<button class="chip" data-weather-pick="${esc(c.name)}" title="${esc(c.label)}">${esc(c.label)}</button>`).join("")
+          : '<span class="muted small">没有找到匹配的城市；可以换个写法，或直接输入「纬度,经度」（如 31.22,121.46）。</span>';
+        candBox.querySelectorAll("[data-weather-pick]").forEach((b) => {
+          b.onclick = () => { if (cityInp) cityInp.value = b.dataset.weatherPick; applyWeather(b.dataset.weatherPick); };
+        });
+      }
+    } catch (e) { if (candBox) candBox.innerHTML = `<span class="muted small">搜索失败：${esc(e.message)}</span>`; }
+  };
+  const saveBtn = m.querySelector("#cfgWeatherSaveBtn");
+  if (saveBtn) saveBtn.onclick = () => applyWeather(cityInp ? cityInp.value.trim() : "");
+  const pingInp = m.querySelector("#cfgPingHost");
+  const pingStatus = m.querySelector("#cfgPingStatus");
+  const pingBtn = m.querySelector("#cfgPingTestBtn");
+  if (pingBtn) pingBtn.onclick = async () => {
+    const host = (pingInp && pingInp.value || "").trim();
+    if (pingStatus) pingStatus.textContent = host ? "测试中…" : "已清除";
+    try {
+      const r = await performPingTest(host);
+      if (!host) { if (pingStatus) pingStatus.textContent = "未配置 Ping 目标（Ping 指标会显示 N/A）"; toast("已清除 Ping 目标"); }
+      else if (pingStatus) pingStatus.textContent = r.ok ? `${r.host}：${r.ms} ms（已保存）` : `${r.host}：不可达（已保存）`;
+      if (host) toast(r.ok ? `Ping ${r.host}: ${r.ms} ms` : `Ping ${r.host} 不可达`, !r.ok);
+      await loadState();
+    } catch (e) { if (pingStatus) pingStatus.textContent = "测试失败：" + e.message; toast(e.message, true); }
+  };
+  m.querySelectorAll("[data-cfg-media]").forEach((sel) => {
+    sel.onchange = async () => {
+      if (!layout) return;
+      const wid = sel.dataset.cfgMedia;
+      const wd = (layout.widgets || []).find((x) => x.id === wid);
+      if (!wd) return;
+      wd.media_id = sel.value;
+      try {
+        const r = await api("/api/layouts/" + encodeURIComponent(layout.id), { method: "PUT", json: layout });
+        layout = r.layout;
+        if (S.layout && S.layout.id === layout.id) {
+          S.layout = r.layout;
+          if (S.view === "editor") { renderWidgetBoxes(); renderProps(); refreshEditorPreview(); }
+        }
+        toast("已保存图片组件配置");
+        await loadState();
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+}
+
+/* ======================================================================
  * 8. media library view
  * ==================================================================== */
 function mediaTypeLabel(t) { return ({ image: "图片", gif: "GIF", video: "视频" }[t]) || t; }
@@ -1917,12 +2324,15 @@ function renderMedia() {
   const root = $("#viewRoot");
   root.classList.remove("editor-root");
   const media = (S.state && S.state.media) || [];
+  const app = (S.state && S.state.app) || {};
+  const maxMb = app.max_upload_mb || 4096;
   root.innerHTML = `
   <div class="card">
-    <div class="card-head"><h2>上传媒体</h2><span class="badge">PNG / JPG / GIF / MP4 / WebM</span></div>
+    <div class="card-head"><h2>上传媒体</h2><span class="badge">PNG / JPG / GIF / MP4 / WebM · 上限 ${esc(String(maxMb))} MB</span></div>
     <div class="dropzone" id="dropzone">点击或拖拽文件到这里上传
       <input type="file" id="fileInput" multiple hidden accept="image/*,video/*,.gif,.mp4,.webm,.mkv,.mov,.avi">
     </div>
+    <div class="upload-status" id="uploadStatus">大文件流式上传（不占内存）；视频时长不限、逐帧流式解码，可循环播放。</div>
   </div>
   <div class="card" style="margin-top:14px">
     <div class="card-head"><h2>播放设置</h2><div id="mediaPbState"></div></div>
@@ -1936,9 +2346,23 @@ function renderMedia() {
       <button class="btn primary" id="playSlideshow" data-action="media-slideshow" disabled>播放选中幻灯片 (<span id="selCount">0</span>)</button>
     </div>
     <div id="playbackControl" style="margin-top:12px"></div>
+    <div class="muted small" id="rotHint" style="margin-top:6px"></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <div class="card-head"><h2>播放列表</h2><span class="muted small">图片/GIF 按停留秒切换，视频播完一段再切下一个</span><span class="spacer"></span><button class="btn primary sm" data-action="playlist-new">＋ 新建播放列表</button></div>
+    <div id="playlistList" class="playlist-list"></div>
   </div>
   <div class="card" style="margin-top:14px">
     <div class="card-head"><h2>媒体库</h2><span class="badge" id="mediaCount">${media.length} 项</span></div>
+    <div class="media-batch-bar" id="mediaBatchBar">
+      <label class="check-wrap"><input type="checkbox" id="mediaSelectAll"> <span>全选</span></label>
+      <span class="muted small" id="mediaSelInfo">已选 0 项</span>
+      <span class="spacer"></span>
+      <select id="batchPlaylistSel" title="选择要加入的播放列表" style="width:170px"></select>
+      <button class="btn sm" data-action="media-batch-to-playlist" id="batchAddToPlaylist" disabled>加入播放列表</button>
+      <button class="btn sm" data-action="media-save-playlist">用所选新建播放列表</button>
+      <button class="btn sm danger" data-action="media-batch-del" id="batchDelBtn" disabled>批量删除</button>
+    </div>
     <div class="media-grid" id="mediaGrid"></div>
   </div>`;
   const dz = $("#dropzone"), fi = $("#fileInput");
@@ -1948,21 +2372,76 @@ function renderMedia() {
   dz.ondragleave = () => dz.classList.remove("drag");
   dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("drag"); uploadFiles(e.dataTransfer.files); };
   renderMediaGrid();
+  renderPlaylistList();
+  updateBatchPlaylistSelect();
+  const selAll = $("#mediaSelectAll");
+  if (selAll) selAll.onchange = () => setAllMediaSelected(selAll.checked);
   tickMedia();
+}
+
+function updateBatchPlaylistSelect() {
+  const sel = $("#batchPlaylistSel");
+  if (!sel) return;
+  const lists = (S.state && S.state.playlists) || [];
+  const cur = sel.value;
+  sel.innerHTML = lists.length
+    ? lists.map((pl) => `<option value="${esc(pl.id)}">${esc(pl.name)} (${(pl.media_ids || []).length})</option>`).join("")
+    : '<option value="">（还没有播放列表）</option>';
+  if (cur && lists.some((pl) => pl.id === cur)) sel.value = cur;
+}
+
+function setAllMediaSelected(on) {
+  const media = (S.state && S.state.media) || [];
+  S.mediaSel = on ? new Set(media.map((m) => m.id)) : new Set();
+  $$("#mediaGrid [data-msel]").forEach((cb) => {
+    cb.checked = on;
+    const card = cb.closest(".media-card");
+    if (card) card.classList.toggle("sel", on);
+  });
+  updateMediaSelCount();
+}
+
+function uploadOneFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/media");
+    const token = localStorage.getItem("msu2_token");
+    if (token) xhr.setRequestHeader("X-API-Token", token);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / Math.max(1, e.total));
+    };
+    xhr.onerror = () => reject(new Error("网络错误"));
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data || {});
+      else reject(new Error((data && data.error) || (xhr.status + " " + xhr.statusText)));
+    };
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    xhr.send(fd);
+  });
 }
 
 async function uploadFiles(files) {
   const list = Array.from(files || []);
   if (!list.length) return;
   let ok = 0;
-  for (const f of list) {
+  const statusEl = $("#uploadStatus");
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
     try {
-      const fd = new FormData();
-      fd.append("file", f, f.name);
-      await api("/api/media", { method: "POST", body: fd });
+      if (statusEl) statusEl.textContent = `上传中（${i + 1}/${list.length}）：${f.name} …`;
+      await uploadOneFile(f, (frac) => {
+        if (!statusEl) return;
+        const pct = Math.round(frac * 100);
+        statusEl.innerHTML = `上传中（${i + 1}/${list.length}）：${esc(f.name)} ${pct}%`
+          + `<div class="progress" style="margin-top:6px"><i style="width:${pct}%"></i></div>`;
+      });
       ok++;
     } catch (e) { toast(`${f.name}: ${e.message}`, true); }
   }
+  if (statusEl) statusEl.textContent = ok ? `已上传 ${ok} 个文件` : "上传失败";
   if (ok) toast(`已上传 ${ok} 个文件`);
   await loadState();
   renderMediaGrid();
@@ -2008,10 +2487,193 @@ function renderMediaGrid() {
 }
 
 function updateMediaSelCount() {
+  const media = (S.state && S.state.media) || [];
+  const n = S.mediaSel.size;
   const el = $("#selCount");
-  if (el) el.textContent = String(S.mediaSel.size);
+  if (el) el.textContent = String(n);
+  const info = $("#mediaSelInfo");
+  if (info) info.textContent = `已选 ${n} 项`;
   const btn = $("#playSlideshow");
-  if (btn) btn.disabled = S.mediaSel.size === 0 || !currentDevice();
+  if (btn) btn.disabled = n === 0 || !currentDevice();
+  const delBtn = $("#batchDelBtn");
+  if (delBtn) delBtn.disabled = n === 0;
+  const addBtn = $("#batchAddToPlaylist");
+  if (addBtn) addBtn.disabled = n === 0 || !((S.state && S.state.playlists) || []).length;
+  const all = $("#mediaSelectAll");
+  if (all) {
+    all.checked = media.length > 0 && n === media.length;
+    all.indeterminate = n > 0 && n < media.length;
+  }
+}
+
+function renderPlaylistList() {
+  const box = $("#playlistList");
+  if (!box) return;
+  const lists = (S.state && S.state.playlists) || [];
+  if (!lists.length) {
+    box.innerHTML = '<div class="muted small" style="padding:6px 0">还没有播放列表。点「新建播放列表」把图片、GIF、视频排成列表循环播放；也可以先在媒体库勾选媒体再点「用选中项建播放列表」。</div>';
+    return;
+  }
+  const mediaById = {};
+  ((S.state && S.state.media) || []).forEach((m) => { mediaById[m.id] = m; });
+  box.innerHTML = lists.map((pl) => {
+    const items = (pl.media_ids || []).map((id) => mediaById[id]).filter(Boolean);
+    const desc = items.slice(0, 5).map((m) => m.name).join(" → ") + (items.length > 5 ? " …" : "");
+    return `<div class="playlist-row" data-plid="${esc(pl.id)}">
+      <div class="pl-main">
+        <div class="pl-name">${esc(pl.name)} <span class="badge">${items.length} 项</span> <span class="badge">${esc(String(pl.interval))}s/图</span> ${pl.loop ? '<span class="badge accent">循环</span>' : '<span class="badge">播完停止</span>'}</div>
+        <div class="pl-desc" title="${esc(desc)}">${esc(desc || "（空）")}</div>
+      </div>
+      <div class="pl-actions">
+        <button class="btn sm primary" data-action="playlist-play" data-id="${esc(pl.id)}" ${items.length ? "" : "disabled"}>▶ 播放</button>
+        <button class="btn sm" data-action="playlist-edit" data-id="${esc(pl.id)}">编辑</button>
+        <button class="btn sm danger" data-action="playlist-del" data-id="${esc(pl.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join("");
+  updateBatchPlaylistSelect();
+  updateMediaSelCount();
+}
+
+function openPlaylistEditor(playlistId) {
+  const media = (S.state && S.state.media) || [];
+  const existing = playlistId ? (((S.state && S.state.playlists) || []).find((p) => p.id === playlistId) || null) : null;
+  const filterIds = (arr) => (arr || []).filter((id) => media.some((m) => m.id === id));
+  const ids = existing ? filterIds(existing.media_ids) : filterIds(Array.from(S.mediaSel));
+  S.plEdit = {
+    id: existing ? existing.id : null,
+    media_ids: ids,
+  };
+  const intervalEl = $("#playInterval"), fitEl = $("#playFit"), fpsEl = $("#playFps");
+  const defaults = {
+    name: existing ? existing.name : (ids.length ? "我的播放列表" : "播放列表"),
+    interval: existing ? existing.interval : Number((intervalEl && intervalEl.value) || 3),
+    loop: existing ? !!existing.loop : true,
+    fit: existing ? existing.fit : ((fitEl && fitEl.value) || "contain"),
+    fps: existing ? existing.fps : Number((fpsEl && fpsEl.value) || 12),
+  };
+  const m = $("#bigModal");
+  const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? "selected" : ""}>${l}</option>`;
+  m.innerHTML = `<div class="big-modal narrow" role="dialog" aria-label="播放列表编辑">
+    <div class="tpl-head">
+      <div class="tpl-head-top">
+        <div><h2 class="tpl-title">${existing ? "编辑播放列表" : "新建播放列表"}</h2>
+        <p class="tpl-sub">列表按顺序播放：图片 / GIF 停留指定秒数，视频完整播完这一段再切下一个；开启「循环」后列表结束从头再来。</p></div>
+        <button class="icon-btn" data-close-big title="关闭" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div class="tpl-body pl-editor-body">
+      <div class="field-grid">
+        <div class="field"><span>名称</span><input type="text" id="plName" maxlength="60" value="${esc(defaults.name)}"></div>
+        <div class="field"><span>图片 / GIF 停留（秒）</span><input type="number" id="plInterval" min="0.3" step="0.5" value="${defaults.interval}"></div>
+        <div class="field"><span>视频帧率 (fps)</span><input type="number" id="plFps" min="1" max="30" value="${defaults.fps}"></div>
+        <div class="field"><span>适配方式</span><select id="plFit">${opt("contain", "完整留边", defaults.fit)}${opt("cover", "裁剪铺满", defaults.fit)}${opt("stretch", "拉伸", defaults.fit)}</select></div>
+      </div>
+      <label class="toggle-row" style="max-width:280px"><span>循环播放整个列表</span><input type="checkbox" id="plLoop" ${defaults.loop ? "checked" : ""}></label>
+      <div class="pl-picker">
+        <div><div class="prop-title">已选（按顺序播放）<span class="badge" id="plCount"></span></div><div id="plSelList" class="pl-list"></div></div>
+        <div><div class="prop-title">媒体库（点添加）</div><div id="plPoolList" class="pl-list"></div></div>
+      </div>
+    </div>
+    <div class="tpl-foot">
+      <span class="muted small" id="plFootHint"></span><span class="spacer"></span>
+      <button class="btn" id="plCancel">取消</button>
+      <button class="btn" id="plSave">保存</button>
+      <button class="btn primary" id="plSavePlay">保存并播放</button>
+    </div>
+  </div>`;
+  m.classList.remove("hidden");
+  m.onclick = (e) => { if (e.target === m) closeBigModal(); };
+  const closeBtn = m.querySelector("[data-close-big]");
+  if (closeBtn) closeBtn.onclick = closeBigModal;
+  const cancelBtn = m.querySelector("#plCancel");
+  if (cancelBtn) cancelBtn.onclick = closeBigModal;
+  const saveBtn = m.querySelector("#plSave");
+  if (saveBtn) saveBtn.onclick = () => savePlaylistEditor(false);
+  const savePlayBtn = m.querySelector("#plSavePlay");
+  if (savePlayBtn) savePlayBtn.onclick = () => savePlaylistEditor(true);
+  renderPlPickerLists();
+}
+
+function renderPlPickerLists() {
+  const ed = S.plEdit;
+  if (!ed) return;
+  const media = (S.state && S.state.media) || [];
+  const byId = {};
+  media.forEach((m) => { byId[m.id] = m; });
+  const sel = $("#plSelList"), pool = $("#plPoolList"), cnt = $("#plCount");
+  if (cnt) cnt.textContent = ` ${ed.media_ids.length} 项`;
+  if (sel) {
+    sel.innerHTML = ed.media_ids.length
+      ? ed.media_ids.map((id, i) => {
+        const m = byId[id];
+        if (!m) return "";
+        return `<div class="pl-item">
+          <span class="pl-idx">${i + 1}</span>
+          <span class="pl-name" title="${esc(m.name)}">${esc(m.name)}</span>
+          <span class="badge">${mediaTypeLabel(m.type)}</span>
+          <span class="pl-ops">
+            <button data-pl-move="-1" data-i="${i}" ${i === 0 ? "disabled" : ""} title="上移">↑</button>
+            <button data-pl-move="1" data-i="${i}" ${i === ed.media_ids.length - 1 ? "disabled" : ""} title="下移">↓</button>
+            <button data-pl-remove="${i}" title="移除">✕</button>
+          </span></div>`;
+      }).join("")
+      : '<div class="muted small" style="padding:10px">还没有添加媒体，从右侧点「添加」。</div>';
+    sel.onclick = (e) => {
+      const mv = e.target.closest("[data-pl-move]");
+      if (mv) {
+        const i = Number(mv.dataset.i), j = i + Number(mv.dataset.plMove);
+        if (j < 0 || j >= ed.media_ids.length) return;
+        [ed.media_ids[i], ed.media_ids[j]] = [ed.media_ids[j], ed.media_ids[i]];
+        renderPlPickerLists();
+        return;
+      }
+      const rm = e.target.closest("[data-pl-remove]");
+      if (rm) { ed.media_ids.splice(Number(rm.dataset.plRemove), 1); renderPlPickerLists(); }
+    };
+  }
+  if (pool) {
+    const rest = media.filter((m) => !ed.media_ids.includes(m.id));
+    pool.innerHTML = rest.length
+      ? rest.map((m) => `<div class="pl-item">
+          <span class="pl-name" title="${esc(m.name)}">${esc(m.name)}</span>
+          <span class="badge">${mediaTypeLabel(m.type)}</span>
+          <button class="btn sm" data-pl-add="${esc(m.id)}">添加</button>
+        </div>`).join("")
+      : '<div class="muted small" style="padding:10px">媒体库里的媒体都已加入（或媒体库为空）。</div>';
+    pool.onclick = (e) => {
+      const add = e.target.closest("[data-pl-add]");
+      if (!add) return;
+      if (!ed.media_ids.includes(add.dataset.plAdd)) ed.media_ids.push(add.dataset.plAdd);
+      renderPlPickerLists();
+    };
+  }
+}
+
+async function savePlaylistEditor(andPlay) {
+  const ed = S.plEdit;
+  if (!ed) return;
+  const name = (($("#plName") && $("#plName").value.trim()) || "播放列表").slice(0, 60);
+  if (!ed.media_ids.length) { toast("请至少添加一个媒体", true); return; }
+  const body = {
+    name,
+    media_ids: ed.media_ids.slice(),
+    interval: Number(($("#plInterval") && $("#plInterval").value) || 3),
+    loop: $("#plLoop") ? $("#plLoop").checked : true,
+    fit: ($("#plFit") && $("#plFit").value) || "contain",
+    fps: Number(($("#plFps") && $("#plFps").value) || 12),
+  };
+  try {
+    let pl;
+    if (ed.id) pl = (await api("/api/playlists/" + encodeURIComponent(ed.id), { method: "PUT", json: body })).playlist;
+    else pl = (await api("/api/playlists", { method: "POST", json: body })).playlist;
+    closeBigModal();
+    S.plEdit = null;
+    await loadState();
+    if (S.view === "media") { renderPlaylistList(); tickMedia(); }
+    toast("播放列表已保存：" + pl.name);
+    if (andPlay) await globalAction("playlist-play", { dataset: { id: pl.id } });
+  } catch (e) { toast(e.message, true); }
 }
 
 function tickMedia() {
@@ -2021,20 +2683,20 @@ function tickMedia() {
   const ctl = $("#playbackControl");
   if (!stateEl || !ctl) return;
   const pb = dev && dev.playback;
+  const settingsNow = (S.state && S.state.settings) || {};
+  const rot = !!settingsNow.rotation_enabled;
+  const pinnedNow = settingsNow.pinned_page || "";
+  const hint = $("#rotHint");
+  if (hint) hint.textContent = pinnedNow
+    ? `停止播放后回到已固定页面「${pageName(pinnedNow)}」（轮播已关闭，可在「页面轮播」页或顶栏恢复轮播）。`
+    : `停止播放后自动回到页面轮播（当前自动轮播：${rot ? "开" : "关"}，可在顶栏「轮播」按钮快速切换）。`;
   if (pb && pb.active) {
-    let pct = 0;
-    if (pb.duration && pb.position != null) pct = clamp(pb.position / pb.duration * 100, 0, 100);
     stateEl.innerHTML = `<span class="badge accent">${esc(dev.name)}</span>`;
-    ctl.innerHTML = `<div class="playback-bar"><span class="pb-title">正在播放：${esc(pb.title || "")}</span>`
-      + `<span class="badge">${esc(pb.kind)}${pb.paused ? " · 已暂停" : ""}</span>`
-      + (pb.kind === "video" && pb.duration ? `<span class="mono small">${Number(pb.position || 0).toFixed(1)} / ${Number(pb.duration).toFixed(1)}s</span><div class="progress"><i style="width:${pct}%"></i></div>` : "")
-      + `<button class="btn sm" data-action="pb-toggle">${pb.paused ? "继续" : "暂停"}</button>`
-      + `<button class="btn sm" data-action="pb-stop">停止</button>`
-      + (pb.error ? `<span class="badge danger">${esc(pb.error)}</span>` : "") + `</div>`;
+    ctl.innerHTML = playbackBarHtml(pb);
   } else {
     stateEl.innerHTML = "";
     ctl.innerHTML = dev
-      ? `<div class="muted small">当前没有正在播放的内容。点击媒体卡片上的「播放」，或勾选多个后播放幻灯片。${pb && pb.error ? " 上次错误：" + esc(pb.error) : ""}</div>`
+      ? `<div class="muted small">当前没有正在播放的内容。媒体卡片「播放」可单曲/单视频播放（可暂停/循环）；勾选多个可临时幻灯片；播放列表可循环混合播放图片/GIF/视频。${pb && pb.error ? " 上次错误：" + esc(pb.error) : ""}</div>`
       : `<div class="muted small">未检测到设备，插入屏幕后即可投放媒体。</div>`;
   }
   updateMediaSelCount();
@@ -2067,7 +2729,15 @@ function renderPages() {
     </div>
   </div>
   <div class="card" style="margin-top:14px">
-    <div class="card-head"><h2>页面列表</h2><span class="sub">顺序即轮播顺序；每台设备独立记住当前页</span></div>
+    <div class="card-head"><h2>页面列表</h2><span class="sub">顺序即轮播顺序；每台设备独立记住当前页，可拖动左侧 ⋮⋮ 排序；「固定」会关闭轮播并停在该页</span><span class="spacer"></span>
+      <span class="page-rot-state">
+        ${settings.pinned_page
+          ? `<span class="badge accent">已固定：${esc(pageName(settings.pinned_page))}</span><button class="btn sm primary" data-action="page-unpin" title="取消固定并恢复自动轮播">恢复轮播</button>`
+          : (settings.rotation_enabled
+            ? `<span class="badge accent">轮播中</span><button class="btn sm" data-action="rotation-off" title="暂停自动轮播（不固定页面）">关闭轮播</button>`
+            : `<span class="badge">轮播已关闭</span><button class="btn sm" data-action="rotation-on" title="重新开启自动轮播">开启轮播</button>`)}
+      </span>
+      <button class="btn sm" data-action="open-content-config" title="配置天气城市 / Ping / 图片等模板内容">模板内容配置</button></div>
     <div id="pageList"></div>
     <div class="divider"></div>
     <div class="row" style="align-items:flex-end">
@@ -2086,9 +2756,11 @@ function renderPageList() {
   const layouts = (S.state && S.state.layouts) || [];
   const dev = currentDevice();
   const activeId = dev && dev.settings.active_page;
+  const pinnedId = ((S.state && S.state.settings) || {}).pinned_page || "";
   if (!pages.length) { box.innerHTML = '<div class="muted small">还没有页面。</div>'; return; }
   box.innerHTML = pages.map((p, i) => `
     <div class="page-row ${p.id === activeId ? "active-page" : ""}" data-pid="${esc(p.id)}">
+      <span class="pg-handle" draggable="true" title="拖动排序">⋮⋮</span>
       <span class="pg-idx">${i + 1}</span>
       <input type="text" class="pg-name" data-pg="name" value="${esc(p.name)}">
       <select class="pg-layout" data-pg="layout">${layouts.map((l) => `<option value="${esc(l.id)}" ${l.id === p.layout ? "selected" : ""}>${esc(l.name)} (${l.width}×${l.height})</option>`).join("")}</select>
@@ -2096,11 +2768,49 @@ function renderPageList() {
       <label class="check-wrap"><input type="checkbox" data-pg="enabled" ${p.enabled ? "checked" : ""}> 启用</label>
       <span class="spacer"></span>
       ${p.id === activeId ? '<span class="badge accent">当前页</span>' : ""}
+      <button class="btn sm ${pinnedId === p.id ? "primary" : ""}" data-action="page-pin" data-id="${esc(p.id)}" title="关闭轮播并固定显示此页">${pinnedId === p.id ? "已固定" : "固定"}</button>
+      <button class="btn sm" data-action="page-config" data-id="${esc(p.id)}" title="配置此页模板的天气/Ping/图片">配置</button>
       <button class="btn sm" data-action="page-apply" data-id="${esc(p.id)}">显示</button>
       <button class="btn sm" data-action="page-move" data-id="${esc(p.id)}" data-dir="-1" ${i === 0 ? "disabled" : ""}>↑</button>
       <button class="btn sm" data-action="page-move" data-id="${esc(p.id)}" data-dir="1" ${i === pages.length - 1 ? "disabled" : ""}>↓</button>
       <button class="btn sm danger" data-action="page-del" data-id="${esc(p.id)}">删除</button>
     </div>`).join("");
+  // drag to reorder pages (handle on the left of each row)
+  let dragPid = null;
+  box.querySelectorAll(".pg-handle").forEach((h) => {
+    const row = h.closest(".page-row");
+    h.addEventListener("dragstart", (e) => {
+      dragPid = row.dataset.pid;
+      row.classList.add("dragging");
+      try { e.dataTransfer.setData("text/plain", dragPid); e.dataTransfer.effectAllowed = "move"; } catch (err) { /* ignore */ }
+    });
+    h.addEventListener("dragend", () => { dragPid = null; row.classList.remove("dragging"); box.querySelectorAll(".drag-over").forEach((r) => r.classList.remove("drag-over")); });
+  });
+  box.querySelectorAll(".page-row").forEach((row) => {
+    row.addEventListener("dragover", (e) => {
+      if (!dragPid || dragPid === row.dataset.pid) return;
+      e.preventDefault();
+      row.classList.add("drag-over");
+    });
+    row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
+    row.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      row.classList.remove("drag-over");
+      const targetId = row.dataset.pid;
+      if (!dragPid || dragPid === targetId) return;
+      const ids = ((S.state && S.state.pages) || []).map((p) => p.id);
+      const from = ids.indexOf(dragPid), to = ids.indexOf(targetId);
+      if (from < 0 || to < 0) return;
+      ids.splice(from, 1);
+      ids.splice(to, 0, dragPid);
+      try {
+        await api("/api/pages/reorder", { method: "POST", json: { ids } });
+        toast("页面顺序已更新");
+        await loadState();
+        renderPages();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
   box.querySelectorAll("[data-pid]").forEach((row) => {
     const pid = row.dataset.pid;
     row.querySelectorAll("[data-pg]").forEach((inp) => {
@@ -2188,7 +2898,7 @@ function renderTouchForm(dev) {
   if (!box) return;
   const touch = (dev.settings && dev.settings.touch) || {};
   const actions = (S.state && S.state.touch_actions) || ["next_page", "prev_page", "flip", "toggle_play", "stop_playback", "clear", "none"];
-  const labels = { next_page: "下一页", prev_page: "上一页", flip: "翻转 180°", toggle_play: "暂停/继续播放", stop_playback: "停止播放", next_media: "下一个媒体", clear: "清屏", none: "无操作" };
+  const labels = { next_page: "下一页", prev_page: "上一页", flip: "翻转 180°", toggle_play: "暂停/继续播放", stop_playback: "停止播放", next_media: "下一项播放", toggle_rotation: "切换自动轮播", clear: "清屏", none: "无操作" };
   const sel = (g, label) => `<div class="field-row" style="margin-bottom:8px"><label>${label}</label>
     <select data-touch-gesture="${g}">${actions.map((a) => `<option value="${esc(a)}" ${touch[g] === a ? "selected" : ""}>${esc(labels[a] || a)}</option>`).join("")}</select></div>`;
   box.innerHTML = sel("click", "单击") + sel("double", "双击") + sel("long", "长按");
@@ -2335,7 +3045,12 @@ function renderSettings() {
       <label class="toggle-row"><span>防烧屏（每帧随机偏移 1–2 px）</span><input type="checkbox" id="setAntiBurn" ${settings.anti_burn ? "checked" : ""}></label>
       <div class="field-grid" style="margin-top:8px">
         <div class="field"><span>Ping 目标主机（可选）</span><input type="text" id="setPing" value="${esc(settings.ping_host || "")}" placeholder="如 223.5.5.5"></div>
-        <div class="field"><span>天气城市（可选）</span><input type="text" id="setWeather" value="${esc(settings.weather_city || "")}" placeholder="如 上海"></div>
+        <div class="field"><span>天气城市（可选，保存后自动加载天气）</span><input type="text" id="setWeather" value="${esc(settings.weather_city || "")}" placeholder="如 上海 / 北京 / 31.22,121.46"></div>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <span class="muted small" id="settingsWeatherStatus">${esc(weatherStatusText(currentWeatherStatus()))}</span>
+        <span class="spacer"></span>
+        <button class="btn sm" data-action="open-content-config" title="搜索城市、测试 Ping、配置图片组件">模板内容配置…</button>
       </div>
       <div class="field"><span>访问令牌（可选，留空不鉴权）</span><input type="password" id="setToken" value="${esc(settings.web_token || "")}" placeholder="设置后 API 需要 X-API-Token"></div>
       <div class="btn-row" style="margin-top:10px"><button class="btn primary" data-action="save-settings">保存全局设置</button></div>
@@ -2395,8 +3110,12 @@ function updateDockBadge(ov) {
  * ==================================================================== */
 const API_DOCS = [
   ["GET", "/api/health", "健康检查"],
-  ["GET", "/api/state", "完整状态：设备、页面、布局、设置、媒体"],
-  ["GET", "/api/metrics", "主机指标快照（含历史序列）"],
+  ["GET", "/api/state", "完整状态：设备、页面、布局、设置、媒体、播放列表"],
+  ["GET", "/api/metrics", "主机指标快照（含历史序列、weather / weather_meta）"],
+  ["GET", "/api/weather", "当前天气状态：城市、实时天气、错误与更新时间"],
+  ["GET", "/api/weather/search?q=上海", "城市搜索（Open-Meteo 地理编码，支持中文/英文/纬度,经度）"],
+  ["POST", "/api/weather/refresh", "保存并刷新天气：{city}（同步返回实时天气或错误）"],
+  ["POST", "/api/ping/test", "测试 Ping：{host}（同时保存 ping_host 到全局设置）"],
   ["GET", "/api/devices", "设备列表"],
   ["POST", "/api/devices/scan", "立即重新扫描串口"],
   ["GET", "/api/devices/<id>", "设备详情（含 SFR 变量表）"],
@@ -2404,8 +3123,8 @@ const API_DOCS = [
   ["POST", "/api/devices/<id>/settings", "更新设备设置（flip / orientation / mirror / brightness / touch）"],
   ["POST", "/api/devices/<id>/page", "切页：{page_id} 或 {step: 1|-1}"],
   ["POST", "/api/devices/<id>/clear", "清屏"],
-  ["POST", "/api/devices/<id>/play", "播放媒体：{media_id | kind:'slideshow', media_ids, fit, loop, fps, interval}"],
-  ["POST", "/api/devices/<id>/playback", "播放控制：{action:'pause'|'resume'|'stop'|'toggle'}"],
+  ["POST", "/api/devices/<id>/play", "播放媒体：{media_id | playlist_id | kind:'slideshow', media_ids, fit, loop, fps, interval}"],
+  ["POST", "/api/devices/<id>/playback", "播放控制：{action:'pause'|'resume'|'stop'|'toggle'|'next'|'prev'}"],
   ["GET", "/api/devices/<id>/preview.png?scale=4", "设备当前实际画面（含翻转、亮度）"],
   ["GET", "/api/devices/<id>/simulated.png?scale=3&flip=0&orientation=landscape", "模拟面板显示（可覆盖设置即时预览）"],
   ["GET", "/api/devices/<id>/sfr", "SFR 寄存器描述与当前值"],
@@ -2436,8 +3155,12 @@ const API_DOCS = [
   ["POST", "/api/pages/reorder", "页面排序：{ids:[...]}"],
   ["GET", "/api/settings", "全局设置"],
   ["POST", "/api/settings", "更新全局设置"],
+  ["GET", "/api/playlists", "播放列表列表（图片/GIF/视频循环列表）"],
+  ["POST", "/api/playlists", "新建播放列表：{name, media_ids, interval, loop, fit, fps}"],
+  ["PUT", "/api/playlists/<id>", "更新播放列表"],
+  ["DELETE", "/api/playlists/<id>", "删除播放列表（不删媒体）"],
   ["GET", "/api/media", "媒体列表"],
-  ["POST", "/api/media", "上传媒体（multipart file 字段或原始字节）"],
+  ["POST", "/api/media", "上传媒体（流式写盘；multipart file 或原始字节；上限 MSU2_MAX_UPLOAD_MB，默认 4096 MB）"],
   ["DELETE", "/api/media/<id>", "删除媒体"],
   ["GET", "/api/media/<id>/thumb", "缩略图 PNG"],
   ["GET", "/api/logs?lines=200", "服务日志"],
@@ -2547,17 +3270,133 @@ async function globalAction(act, el) {
         await api(`/api/devices/${encodeURIComponent(dev.id)}/page`, { method: "POST", json: { page_id: el.dataset.id } });
         await loadState();
         break;
-      case "pb-toggle":
-      case "pb-stop": {
+      case "pb-toggle": {
         if (!dev) return;
-        let action = "stop";
-        if (act === "pb-toggle") {
-          const detail = await api(`/api/devices/${encodeURIComponent(dev.id)}`);
-          const fresh = detail.device && detail.device.playback;
-          action = fresh && fresh.paused ? "resume" : "pause";
-        }
+        const detail = await api(`/api/devices/${encodeURIComponent(dev.id)}`);
+        const fresh = detail.device && detail.device.playback;
+        const action = fresh && fresh.paused ? "resume" : "pause";
         await api(`/api/devices/${encodeURIComponent(dev.id)}/playback`, { method: "POST", json: { action } });
         await loadState();
+        break;
+      }
+      case "pb-prev":
+      case "pb-next": {
+        if (!dev) return;
+        await api(`/api/devices/${encodeURIComponent(dev.id)}/playback`, { method: "POST", json: { action: act === "pb-next" ? "next" : "prev" } });
+        await loadState();
+        break;
+      }
+      case "pb-stop": {
+        if (!dev) return;
+        await api(`/api/devices/${encodeURIComponent(dev.id)}/playback`, { method: "POST", json: { action: "stop" } });
+        const rotOn = !!(((S.state && S.state.settings) || {}).rotation_enabled);
+        toast(rotOn ? "已停止播放，恢复页面轮播" : "已停止播放");
+        await loadState();
+        break;
+      }
+      case "toggle-rotation": {
+        const cur = !!(((S.state && S.state.settings) || {}).rotation_enabled);
+        const wasPinned = !!(((S.state && S.state.settings) || {}).pinned_page);
+        const r = await api("/api/settings", { method: "POST", json: { rotation_enabled: !cur } });
+        if (S.state) S.state.settings = Object.assign({}, S.state.settings, r.settings || {});
+        updateRotToggle();
+        toast(r.settings && r.settings.rotation_enabled
+          ? (wasPinned ? "已取消固定，恢复自动轮播" : "已开启自动轮播") : "已暂停自动轮播");
+        await loadState();
+        if (S.view === "pages") renderPages();
+        break;
+      }
+      case "page-pin": {
+        const pid = el.dataset.id;
+        await api(`/api/pages/${encodeURIComponent(pid)}/pin`, { method: "POST", json: { device_id: S.deviceId || null } });
+        toast(`已固定「${pageName(pid)}」并关闭轮播`);
+        await loadState();
+        if (S.view === "pages") renderPages();
+        break;
+      }
+      case "page-unpin": {
+        await api("/api/pages/unpin", { method: "POST", json: { device_id: S.deviceId || null } });
+        toast("已取消固定，恢复自动轮播");
+        await loadState();
+        if (S.view === "pages") renderPages();
+        break;
+      }
+      case "rotation-off": {
+        await api("/api/settings", { method: "POST", json: { rotation_enabled: false } });
+        toast("已关闭自动轮播");
+        await loadState();
+        if (S.view === "pages") renderPages();
+        break;
+      }
+      case "rotation-on": {
+        await api("/api/settings", { method: "POST", json: { rotation_enabled: true } });
+        toast("已开启自动轮播");
+        await loadState();
+        if (S.view === "pages") renderPages();
+        break;
+      }
+      case "open-content-config":
+        openContentConfig(null, null);
+        break;
+      case "page-config": {
+        const pg = ((S.state && S.state.pages) || []).find((p) => p.id === el.dataset.id);
+        if (pg) openContentConfig(pg.layout, null, pg);
+        break;
+      }
+      case "playlist-new":
+      case "media-save-playlist":
+        openPlaylistEditor(null);
+        break;
+      case "playlist-edit":
+        openPlaylistEditor(el.dataset.id);
+        break;
+      case "playlist-del": {
+        const id = el.dataset.id;
+        const pl = ((S.state && S.state.playlists) || []).find((p) => p.id === id);
+        const ok = await modalConfirm("删除播放列表", `删除播放列表「${pl ? pl.name : id}」？不会删除媒体文件。`, "删除", true);
+        if (!ok) return;
+        await api("/api/playlists/" + encodeURIComponent(id), { method: "DELETE" });
+        toast("播放列表已删除");
+        await loadState();
+        if (S.view === "media") { renderPlaylistList(); tickMedia(); }
+        break;
+      }
+      case "media-batch-to-playlist": {
+        const pid = $("#batchPlaylistSel") && $("#batchPlaylistSel").value;
+        const pl = ((S.state && S.state.playlists) || []).find((p) => p.id === pid);
+        if (!pl) { toast("请先新建一个播放列表", true); return; }
+        const curIds = pl.media_ids || [];
+        const addIds = Array.from(S.mediaSel).filter((id) => !curIds.includes(id));
+        if (!addIds.length) { toast("所选媒体已在播放列表中", true); return; }
+        await api("/api/playlists/" + encodeURIComponent(pid), { method: "PUT", json: { media_ids: curIds.concat(addIds) } });
+        toast(`已把 ${addIds.length} 项加入「${pl.name}」`);
+        await loadState();
+        if (S.view === "media") { renderPlaylistList(); tickMedia(); }
+        break;
+      }
+      case "media-batch-del": {
+        const ids = Array.from(S.mediaSel);
+        if (!ids.length) return;
+        const ok = await modalConfirm("批量删除媒体", `确定删除选中的 ${ids.length} 个媒体文件吗？播放列表里的对应引用会一并移除。`, "批量删除", true);
+        if (!ok) return;
+        let done = 0;
+        for (const id of ids) {
+          try { await api("/api/media/" + encodeURIComponent(id), { method: "DELETE" }); done++; } catch (e) { toast(e.message, true); }
+        }
+        S.mediaSel.clear();
+        toast(`已删除 ${done} 个媒体`);
+        await loadState();
+        if (S.view === "media") { renderMediaGrid(); renderPlaylistList(); tickMedia(); }
+        break;
+      }
+      case "playlist-play": {
+        if (!dev) { toast("未检测到设备", true); return; }
+        const id = el.dataset.id;
+        await api(`/api/devices/${encodeURIComponent(dev.id)}/play`, { method: "POST", json: { playlist_id: id } });
+        const pl = ((S.state && S.state.playlists) || []).find((p) => p.id === id);
+        toast("开始播放列表：" + (pl ? pl.name : id));
+        await loadState();
+        if (S.view === "media") tickMedia();
         break;
       }
       case "media-play": {
@@ -2587,6 +3426,7 @@ async function globalAction(act, el) {
         toast("已删除");
         await loadState();
         renderMediaGrid();
+        renderPlaylistList();
         break;
       }
       case "page-add": {
@@ -2637,6 +3477,7 @@ async function globalAction(act, el) {
         await api("/api/settings", { method: "POST", json: body });
         toast("轮播设置已保存");
         await loadState();
+        if (S.view === "pages") renderPages();
         break;
       }
       case "dev-refresh":
@@ -2706,9 +3547,18 @@ async function globalAction(act, el) {
           portrait_rotate: $("#setPortraitRot").value,
           web_token: $("#setToken").value.trim(),
         };
+        const prevWeather = ((S.state && S.state.settings) || {}).weather_city || "";
         await api("/api/settings", { method: "POST", json: body });
         if (body.web_token) localStorage.setItem("msu2_token", body.web_token); else localStorage.removeItem("msu2_token");
-        toast("全局设置已保存");
+        if (body.weather_city && body.weather_city !== prevWeather) {
+          try {
+            const r = await performWeatherRefresh(body.weather_city);
+            toast(r.weather ? `设置已保存，天气：${r.weather.city || body.weather_city} ${r.weather.desc || ""}`.trim()
+              : `设置已保存，但天气获取失败：${r.error || "请检查城市名或网络"}`, !r.weather);
+          } catch (e) { toast("全局设置已保存（天气暂未刷新）"); }
+        } else {
+          toast("全局设置已保存");
+        }
         await loadState();
         break;
       }
@@ -2721,6 +3571,7 @@ async function globalAction(act, el) {
         break;
       }
       case "dock-toggle":
+        if (S.dockSuppressClick) break;
         S.dockCollapsed = !S.dockCollapsed;
         localStorage.setItem("msu2_dock_collapsed", S.dockCollapsed ? "1" : "0");
         refreshDock();
@@ -2743,7 +3594,11 @@ function bindGlobalEvents() {
     if (b && !b.dataset.actHandled) {
       const act = b.dataset.action;
       if (["theme-toggle", "select-device", "rescan", "reconnect", "flip", "clear", "page-prev", "page-next", "set-page",
-        "pb-toggle", "pb-stop", "media-play", "media-slideshow", "media-del", "page-add", "page-apply",
+        "pb-toggle", "pb-stop", "pb-prev", "pb-next", "toggle-rotation",
+        "playlist-new", "playlist-edit", "playlist-del", "playlist-play", "media-save-playlist",
+        "media-batch-to-playlist", "media-batch-del", "open-content-config", "page-config",
+        "media-play", "media-slideshow", "media-del", "page-add", "page-apply",
+        "page-pin", "page-unpin", "rotation-off", "rotation-on",
         "page-move", "page-del", "save-rotation", "dev-refresh", "load-sfr", "load-flash", "load-logs",
         "touch-save", "sim-touch", "flash-burn", "save-settings", "save-device-settings", "dock-toggle"].includes(act)) {
         globalAction(act, b);
@@ -2779,6 +3634,7 @@ function bindGlobalEvents() {
     }
   });
   window.addEventListener("resize", () => {
+    if (S.view !== "editor" && S.dockPos) applyDockPos();
     if (S.view !== "editor" || !S.layout) return;
     if (S.zoomMode === "fit") {
       updateCanvasSize(); renderWidgetBoxes(); refreshEditorPreview();

@@ -19,7 +19,8 @@ function loadPlaywright() {
     process.env.PLAYWRIGHT_PATH,
     "playwright",
     "playwright-core",
-    "playwright",
+    "/usr/lib/node_modules/playwright",
+    "/usr/local/lib/node_modules/playwright",
   ].filter(Boolean);
   for (const c of candidates) {
     try { return require(c); } catch (e) { /* try next */ }
@@ -49,7 +50,7 @@ async function until(fn, timeout = 10000, interval = 150) {
     try { const v = await fn(); if (v) return v; } catch (e) { lastErr = e; }
     await sleep(interval);
   }
-  throw new Error("timeout waiting for condition" + (lastErr ? ": " + lastErr.message : ""));
+  throw new Error("timeout waiting for condition [" + String(fn).replace(/\s+/g, " ").slice(0, 140) + "]" + (lastErr ? ": " + lastErr.message : ""));
 }
 async function api(p, opts = {}) {
   const o = Object.assign({}, opts);
@@ -102,6 +103,12 @@ async function cleanupArtifacts() {
   for (const it of tr.items || []) {
     if ((it.name || "").startsWith("e2e-") || (it.id || "").startsWith("e2e-")) {
       await api("/api/trash/" + encodeURIComponent(it.trash_id), { method: "DELETE" }).catch(() => {});
+    }
+  }
+  const stp = await getState().catch(() => ({}));
+  for (const pl of stp.playlists || []) {
+    if ((pl.name || "").startsWith("e2e-")) {
+      await api("/api/playlists/" + encodeURIComponent(pl.id), { method: "DELETE" }).catch(() => {});
     }
   }
   const tpls = await api("/api/templates").catch(() => ({ templates: [] }));
@@ -201,6 +208,18 @@ async function main() {
 
   await step("dashboard: virtual screen dock hidden on dashboard", async () => {
     assert((await page.locator("#screenDock").getAttribute("class")).includes("hidden"), "dock hidden");
+  });
+
+  await step("dashboard: topbar quick rotation toggle", async () => {
+    const before = (await getState()).settings.rotation_enabled;
+    const beforeTxt = await page.locator("#rotToggleText").innerText();
+    await page.click("#rotToggle");
+    await until(async () => (await getState()).settings.rotation_enabled !== before, 5000);
+    const after = (await getState()).settings.rotation_enabled;
+    await until(async () => (await page.locator("#rotToggleText").innerText()) === (after ? "轮播 开" : "轮播 关"), 5000);
+    await page.click("#rotToggle");
+    await until(async () => (await getState()).settings.rotation_enabled === before, 5000);
+    await until(async () => (await page.locator("#rotToggleText").innerText()) === beforeTxt, 5000);
   });
 
   // ------------------------------------------------------------------
@@ -392,15 +411,30 @@ async function main() {
     assert((await page.locator("#tplCats .chip").allInnerTexts()).some((t) => t.trim() === "监控"), "category chips");
     await page.click('#tplCats [data-tplcat="时钟"]');
     await page.waitForTimeout(250);
-    assert((await page.locator(".tpl-card").count()) === 5, "clock category has 5 templates");
+    assert((await page.locator(".tpl-card").count()) === 6, "clock category has 6 templates");
     await page.fill("#tplSearch", "竖屏");
     await page.waitForTimeout(250);
-    assert((await page.locator(".tpl-card").count()) === 2, "search narrows to 2 portrait clocks");
+    assert((await page.locator(".tpl-card").count()) === 3, "search narrows to 3 portrait clocks");
     await page.fill("#tplSearch", "");
     await page.waitForTimeout(200);
     // wait for previews to load lazily (at least the first visible ones)
     await until(async () => (await page.evaluate(() => [...document.querySelectorAll(".tpl-thumb")].filter((i) => i.complete && i.naturalWidth > 0).length)) >= 3, 8000);
     await page.screenshot({ path: SHOT_DIR + "/09-templates.png" });
+  });
+
+  await step("templates: config badge + content-config round trip", async () => {
+    await page.click('#tplCats [data-tplcat="全部"]');
+    await page.waitForTimeout(300);
+    const weatherCard = page.locator(".tpl-card", { hasText: "天气" }).first();
+    assert((await weatherCard.innerText()).includes("需配置"), "weather template shows 需配置 badge");
+    // open content config from the template library, then closing returns to the library
+    await page.click('#bigModal [data-open-content-config]');
+    await page.waitForSelector("#cfgWeatherCity");
+    assert((await page.locator(".cfg-modal .tpl-title").innerText()).includes("模板内容配置"), "content config modal opened");
+    await page.click("#cfgCloseBtn");
+    await page.waitForSelector("#bigModal .tpl-card");
+    assert((await page.locator("#bigModal .tpl-title").innerText()).includes("模板库"), "returns to template library");
+    // leave the library open for the next step
   });
 
   await step("templates: create layout from template with provenance", async () => {
@@ -481,7 +515,7 @@ async function main() {
     await page.locator(".trash-item", { hasText: "e2e-layout" }).locator("[data-trash-restore]").click();
     await until(async () => (await page.inputValue("#edName")) === "e2e-layout", 6000);
     assert((await getState()).layouts.some((l) => l.id === e2eLayoutId), "restored layout back in list");
-    assert((await api("/api/trash")).items.length === 0, "trash empty after restore");
+    assert(!(await api("/api/trash")).items.some((it) => it.name === "e2e-layout"), "e2e layout gone from trash after restore");
     // delete again and purge permanently via UI
     await page.click('[data-ed="del"]');
     await page.waitForSelector('#modal [data-m="ok"]');
@@ -512,6 +546,102 @@ async function main() {
     }, 15000);
     await until(async () => (await page.locator(".media-card").count()) >= files.length, 5000);
     await page.screenshot({ path: SHOT_DIR + "/04-media.png" });
+  });
+
+  await step("content config: page config modal (weather city, ping test, image widget media)", async () => {
+    const st = await getState();
+    const pic = st.media.find((m) => m.name === "e2e-pic.png");
+    assert(pic, "uploaded png available");
+    // temp layout with an image widget + page using it
+    const cfgLayout = {
+      id: "e2e-cfg-layout", name: "e2e-cfg-layout", width: 160, height: 80, background: "#101010",
+      widgets: [{ id: "img1", type: "image", x: 2, y: 2, w: 74, h: 76, fit: "cover", media_id: "" }],
+    };
+    await api("/api/layouts/e2e-cfg-layout", { method: "PUT", json: cfgLayout });
+    await api("/api/pages", { method: "POST", json: { name: "e2e-cfg-page", layout: "e2e-cfg-layout", duration: 5, enabled: true } });
+    await until(async () => (await getState()).pages.some((p) => p.name === "e2e-cfg-page"), 5000);
+    // reload so the page picks up the freshly created page/layout in /api/state
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+    await page.click('.nav-item[data-nav="pages"]');
+    const row = page.locator('.page-row:has(input.pg-name[value="e2e-cfg-page"])');
+    await until(async () => (await row.count()) === 1, 6000);
+    await row.locator('[data-action="page-config"]').click();
+    await page.waitForSelector("#cfgWeatherCity");
+    // image widget media selector
+    await page.selectOption('[data-cfg-media="img1"]', pic.id);
+    await until(async () => {
+      const lay = await getLayout("e2e-cfg-layout");
+      return lay.widgets[0].media_id === pic.id;
+    }, 5000);
+    // weather city save (works via real backend; status contains city whether online or error)
+    const origSettings = (await getState()).settings;
+    await page.fill("#cfgWeatherCity", "上海");
+    await page.click("#cfgWeatherSaveBtn");
+    await until(async () => (await getState()).settings.weather_city === "上海", 8000);
+    // real network geocoding/forecast can take several seconds (urllib timeouts are 6 s each)
+    await until(async () => (await page.locator("#cfgWeatherStatus").innerText()).includes("上海"), 30000);
+    // ping test
+    await page.fill("#cfgPingHost", "223.5.5.5");
+    await page.click("#cfgPingTestBtn");
+    await until(async () => (await getState()).settings.ping_host === "223.5.5.5", 5000);
+    await until(async () => (await page.locator("#cfgPingStatus").innerText()).includes("223.5.5.5"), 15000);
+    await page.screenshot({ path: SHOT_DIR + "/04a-content-config.png" });
+    // restore settings
+    await api("/api/settings", { method: "POST", json: { weather_city: origSettings.weather_city || "", ping_host: origSettings.ping_host || "" } });
+    if (!(origSettings.weather_city || "")) await api("/api/weather/refresh", { method: "POST", json: { city: "" } }).catch(() => {});
+    await page.click("#cfgCloseBtn");
+    await page.click('.nav-item[data-nav="media"]');
+    await page.waitForSelector("#mediaGrid");
+    await page.waitForTimeout(300);
+  });
+
+  await step("media: playlist create (mixed media), play, next/prev, pause/resume, stop, edit/delete", async () => {
+    await page.click('[data-action="playlist-new"]');
+    await page.waitForSelector("#plName");
+    await page.fill("#plName", "e2e-playlist");
+    await page.fill("#plInterval", "0.6");
+    const names = ["e2e-pic.png", "e2e-anim.gif"].concat(fx.haveFfmpeg ? ["e2e-video.mp4"] : []);
+    for (const n of names) {
+      const item = page.locator("#plPoolList .pl-item", { hasText: n });
+      await item.locator("[data-pl-add]").click();
+      await page.waitForTimeout(120);
+    }
+    assert((await page.locator("#plSelList .pl-item").count()) === names.length, "playlist editor lists selected items");
+    await page.screenshot({ path: SHOT_DIR + "/04c-playlist-editor.png" });
+    await page.click("#plSavePlay");
+    await until(async () => (await getState()).playlists.some((p) => p.name === "e2e-playlist"), 6000);
+    await until(async () => {
+      const pb = (await getDev()).playback;
+      return pb && pb.active && pb.playlist_name === "e2e-playlist";
+    }, 8000);
+    const pb1 = (await getDev()).playback;
+    assert(pb1.total === names.length && pb1.can_skip === true, "playlist playback state: " + JSON.stringify(pb1));
+    await until(async () => ((await getDev()).playback.frames || 0) >= 1, 8000);
+    const idx0 = (await getDev()).playback.index;
+    await page.click('[data-action="pb-next"]');
+    await until(async () => (await getDev()).playback.index !== idx0, 6000);
+    await page.click('[data-action="pb-prev"]');
+    await until(async () => (await getDev()).playback.index === idx0, 6000);
+    await page.click('[data-action="pb-toggle"]');
+    await until(async () => (await getDev()).playback.paused === true, 6000);
+    await page.click('[data-action="pb-toggle"]');
+    await until(async () => (await getDev()).playback.paused === false, 6000);
+    const framesBeforeStop = (await getDev()).stats.frames;
+    await page.click('[data-action="pb-stop"]');
+    await until(async () => !(await getDev()).playback.active, 6000);
+    await until(async () => (await getDev()).stats.frames > framesBeforeStop, 8000);
+    // edit then delete playlist via UI
+    const pl = (await getState()).playlists.find((p) => p.name === "e2e-playlist");
+    await page.locator(`.playlist-row[data-plid="${pl.id}"] [data-action="playlist-edit"]`).click();
+    await page.waitForSelector("#plName");
+    await page.fill("#plName", "e2e-playlist2");
+    await page.click("#plSave");
+    await until(async () => (await getState()).playlists.some((p) => p.name === "e2e-playlist2"), 6000);
+    await page.locator(`.playlist-row[data-plid="${pl.id}"] [data-action="playlist-del"]`).click();
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => !(await getState()).playlists.some((p) => p.id === pl.id), 6000);
   });
 
   await step("media: play/pause/resume/stop video from card", async () => {
@@ -551,6 +681,57 @@ async function main() {
     await until(async () => !(await getDev()).playback.active, 5000);
   });
 
+  await step("media: batch management (select all, add to playlist, batch delete)", async () => {
+    // clear any leftover selection from the slideshow step
+    while ((await page.locator("#mediaGrid [data-msel]:checked").count()) > 0) {
+      await page.locator("#mediaGrid [data-msel]:checked").first().uncheck();
+    }
+    const st0 = await getState();
+    const pic = st0.media.find((m) => m.name === "e2e-pic.png");
+    const anim = st0.media.find((m) => m.name === "e2e-anim.gif");
+    const vid = st0.media.find((m) => m.name === "e2e-video.mp4");
+    // create a playlist with just the png, then batch-add other selected media to it
+    await page.click('[data-action="playlist-new"]');
+    await page.waitForSelector("#plName");
+    await page.fill("#plName", "e2e-batch-pl");
+    await page.locator("#plPoolList .pl-item", { hasText: "e2e-pic.png" }).locator("[data-pl-add]").click();
+    await page.click("#plSave");
+    await until(async () => (await getState()).playlists.some((p) => p.name === "e2e-batch-pl"), 6000);
+    const bpl = (await getState()).playlists.find((p) => p.name === "e2e-batch-pl");
+    const targets = [anim, vid].filter(Boolean);
+    for (const m of targets) await page.locator(`.media-card[data-mid="${m.id}"] [data-msel]`).check();
+    await until(async () => (await page.locator("#mediaSelInfo").innerText()).includes(String(targets.length)), 4000);
+    await page.selectOption("#batchPlaylistSel", bpl.id);
+    await page.click('[data-action="media-batch-to-playlist"]');
+    await until(async () => {
+      const pl = (await getState()).playlists.find((p) => p.id === bpl.id);
+      return pl && targets.every((m) => pl.media_ids.includes(m.id));
+    }, 6000);
+    // select all / clear all
+    await page.check("#mediaSelectAll");
+    const allCount = (await getState()).media.length;
+    assert((await page.locator("#mediaSelInfo").innerText()).includes(`已选 ${allCount} 项`), "select all count");
+    await page.uncheck("#mediaSelectAll");
+    assert((await page.locator("#mediaSelInfo").innerText()).includes("已选 0 项"), "unselect all");
+    // select targets again and batch delete
+    for (const m of targets) await page.locator(`.media-card[data-mid="${m.id}"] [data-msel]`).check();
+    await page.screenshot({ path: SHOT_DIR + "/04d-media-batch.png" });
+    await page.click('[data-action="media-batch-del"]');
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => {
+      const st = await getState();
+      return targets.every((m) => !st.media.some((x) => x.id === m.id));
+    }, 8000);
+    const after = (await getState()).playlists.find((p) => p.id === bpl.id);
+    assert(targets.every((m) => !after.media_ids.includes(m.id)), "playlist refs removed after batch delete");
+    assert(pic && (await getState()).media.some((m) => m.id === pic.id), "unselected media kept");
+    await page.locator(`.playlist-row[data-plid="${bpl.id}"] [data-action="playlist-del"]`).click();
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => !(await getState()).playlists.some((p) => p.id === bpl.id), 6000);
+  });
+
   await step("media: delete uploaded items via UI", async () => {
     let n = await page.locator(".media-card", { hasText: "e2e-" }).count();
     for (let i = 0; i < n; i++) {
@@ -567,6 +748,21 @@ async function main() {
   // 4. pages & rotation
   // ------------------------------------------------------------------
   console.log("\n== 页面轮播 ==");
+  await step("pages: default rotation ships 12 pages", async () => {
+    await page.click('.nav-item[data-nav="pages"]');
+    await page.waitForSelector("#pageList .page-row");
+    const st = await getState();
+    assert(st.pages.length >= 12, "state has >=12 default pages: " + st.pages.length);
+    const rows = await page.locator("#pageList .page-row").count();
+    assert(rows === st.pages.length, `UI lists all ${st.pages.length} pages (got ${rows})`);
+    const names = st.pages.map((p) => (p.name || "").trim());
+    for (const n of ["主机总览", "进程榜 · CPU", "进程榜 · 内存", "磁盘与网络", "性能仪表盘", "网络监控", "存储监控", "极简 CPU", "大时钟", "天气", "IP 二维码", "主机信息"]) {
+      assert(names.includes(n), "default rotation includes " + n);
+    }
+    for (const p of st.pages) assert(st.layouts.find((l) => l.id === p.layout), "page layout exists: " + p.layout);
+    await page.screenshot({ path: SHOT_DIR + "/04b-pages-defaults.png" });
+  });
+
   await step("pages: add, edit duration, apply, reorder, disable, delete", async () => {
     await page.click('.nav-item[data-nav="pages"]');
     await page.waitForSelector("#newPageName");
@@ -581,7 +777,10 @@ async function main() {
     await until(async () => { const p = (await getState()).pages.find((x) => x.id === pg.id); return p && p.duration === 3; }, 5000);
     await row.locator('[data-action="page-apply"]').click();
     await until(async () => (await getDev()).settings.active_page === pg.id, 5000);
-    // reorder up
+    // drag handle reorders pages (drop on the 2nd row -> index 1)
+    await row.locator(".pg-handle").dragTo(page.locator(".page-row").nth(1));
+    await until(async () => (await getState()).pages.findIndex((x) => x.id === pg.id) === 1, 6000);
+    // reorder up (1 -> 0)
     const idxBefore = (await getState()).pages.findIndex((x) => x.id === pg.id);
     await row.locator('[data-action="page-move"][data-dir="-1"]').click();
     await until(async () => (await getState()).pages.findIndex((x) => x.id === pg.id) === idxBefore - 1, 5000);
@@ -615,6 +814,52 @@ async function main() {
     }
     await page.evaluate(() => { document.querySelector("#pgRotInterval").value = String(window.__origRot || 5); });
     await api("/api/settings", { method: "POST", json: { rotation_interval: orig.settings.rotation_interval || 5 } });
+  });
+
+  await step("pages: pin page (rotation off), unpin resumes, close/open rotation + topbar", async () => {
+    await api("/api/settings", { method: "POST", json: { rotation_enabled: true, pinned_page: "" } });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+    await page.click('.nav-item[data-nav="pages"]');
+    await page.waitForSelector("#pageList .page-row");
+    // close / open rotation controls
+    await page.waitForSelector('[data-action="rotation-off"]');
+    await page.click('[data-action="rotation-off"]');
+    await until(async () => (await getState()).settings.rotation_enabled === false, 5000);
+    await page.waitForSelector('[data-action="rotation-on"]');
+    await page.click('[data-action="rotation-on"]');
+    await until(async () => (await getState()).settings.rotation_enabled === true, 5000);
+    await page.waitForSelector('[data-action="rotation-off"]');
+    // pin the process-cpu page via the row button
+    const targetRow = page.locator('.page-row[data-pid="process-cpu"]');
+    await until(async () => (await targetRow.count()) === 1, 4000);
+    await targetRow.locator('[data-action="page-pin"]').click();
+    await until(async () => (await getState()).settings.pinned_page === "process-cpu", 5000);
+    await until(async () => (await getDev()).settings.active_page === "process-cpu", 5000);
+    assert((await getState()).settings.rotation_enabled === false, "pin switches rotation off");
+    await page.waitForSelector('[data-action="page-unpin"]');
+    await page.waitForSelector('.page-row[data-pid="process-cpu"] [data-action="page-pin"].primary');
+    await page.waitForTimeout(1200);
+    assert((await getDev()).settings.active_page === "process-cpu", "pinned page stays fixed");
+    await page.screenshot({ path: SHOT_DIR + "/04c-pages-pinned.png" });
+    // unpin via the header button -> rotation resumes
+    await page.click('[data-action="page-unpin"]');
+    await until(async () => (await getState()).settings.rotation_enabled === true
+      && (await getState()).settings.pinned_page === "", 5000);
+    // pin again, topbar shows 已固定 and clicking it resumes rotation (clears pin)
+    await page.locator('.page-row[data-pid="process-cpu"] [data-action="page-pin"]').click();
+    await until(async () => (await getState()).settings.pinned_page === "process-cpu", 5000);
+    await until(async () => (await page.locator("#rotToggleText").innerText()) === "已固定", 5000);
+    await page.click("#rotToggle");
+    await until(async () => (await getState()).settings.rotation_enabled === true
+      && (await getState()).settings.pinned_page === "", 5000);
+    // restore deterministic state for subsequent steps
+    await api("/api/settings", { method: "POST", json: { rotation_enabled: false, pinned_page: "" } });
+    await api("/api/devices/" + encodeURIComponent((await getDev()).id) + "/page", { method: "POST", json: { page_id: "overview" } });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(400);
+    await page.click('.nav-item[data-nav="pages"]');
+    await page.waitForSelector("#pageList .page-row");
   });
 
   // ------------------------------------------------------------------
@@ -697,6 +942,41 @@ async function main() {
     await until(async () => (await page.locator("#screenDock").getAttribute("class")).includes("collapsed"), 3000);
     await page.click("#screenDock .dock-head");
     await until(async () => !(await page.locator("#screenDock").getAttribute("class")).includes("collapsed"), 3000);
+  });
+
+  await step("dock: default bottom-left, drag moves + persists, double-click resets", async () => {
+    await page.click('.nav-item[data-nav="media"]');
+    await page.waitForTimeout(500);
+    const dock = page.locator("#screenDock");
+    if ((await dock.getAttribute("class")).includes("collapsed")) {
+      await dock.locator(".dock-head").click();
+      await page.waitForTimeout(200);
+    }
+    const r0 = await dock.boundingBox();
+    assert(r0.x >= 10 && r0.x <= 40, "dock default left ~18: " + JSON.stringify(r0));
+    assert(r0.y + r0.height >= 1050 - 40, "dock default bottom ~18: " + JSON.stringify(r0));
+    const hb = await dock.locator(".dock-head").boundingBox();
+    await page.mouse.move(hb.x + 50, hb.y + 12);
+    await page.mouse.down();
+    await page.mouse.move(hb.x + 50 + 180, hb.y + 12 - 120, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const r1 = await dock.boundingBox();
+    assert(Math.abs((r1.x - r0.x) - 180) < 15 && Math.abs((r1.y - r0.y) + 120) < 15,
+      "dock dragged: " + JSON.stringify({ r0, r1 }));
+    assert(!(await dock.getAttribute("class")).includes("collapsed"), "drag does not collapse dock");
+    const saved = await page.evaluate(() => localStorage.getItem("msu2_dock_pos"));
+    assert(saved && saved.includes("left"), "dock position persisted: " + saved);
+    await dock.locator(".dock-head").dblclick();
+    await page.waitForTimeout(300);
+    const r2 = await dock.boundingBox();
+    assert(Math.abs(r2.x - r0.x) < 4 && Math.abs(r2.y - r0.y) < 4,
+      "double-click resets dock position: " + JSON.stringify({ r0, r2 }));
+    assert((await page.evaluate(() => localStorage.getItem("msu2_dock_pos"))) === null, "stored position cleared");
+    if ((await dock.getAttribute("class")).includes("collapsed")) {
+      await dock.locator(".dock-head").click();
+      await page.waitForTimeout(150);
+    }
   });
 
   // ------------------------------------------------------------------
