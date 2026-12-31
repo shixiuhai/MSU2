@@ -101,7 +101,50 @@ def create_app(service: Service) -> Flask:
     @app.get("/api/templates")
     @api
     def templates():
-        return jsonify({"ok": True, "templates": D.get_templates()})
+        return no_cache(jsonify({"ok": True, "categories": D.TEMPLATE_CATEGORIES,
+                                 "templates": service.list_templates()}))
+
+    @app.get("/api/templates/<tid>")
+    @api
+    def template_get(tid):
+        tpl = service.get_template(tid)
+        if tpl is None:
+            return _json_error("模板不存在", 404)
+        return jsonify({"ok": True, "template": tpl})
+
+    @app.get("/api/templates/<tid>/preview.png")
+    @api
+    def template_preview(tid):
+        try:
+            scale = int(request.args.get("scale", 2))
+        except Exception:
+            scale = 2
+        png = service.template_preview_png(tid, max(1, min(4, scale)))
+        if png is None:
+            return _json_error("模板不存在", 404)
+        return no_cache(Response(png, mimetype="image/png"))
+
+    @app.post("/api/templates")
+    @api
+    def template_add():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json_error("请求体必须是 JSON")
+        tpl = service.save_template(body)
+        return jsonify({"ok": True, "template": tpl})
+
+    @app.put("/api/templates/<tid>")
+    @api
+    def template_update(tid):
+        body = request.get_json(silent=True) or {}
+        tpl = service.update_template(tid, body)
+        return jsonify({"ok": True, "template": tpl})
+
+    @app.delete("/api/templates/<tid>")
+    @api
+    def template_delete(tid):
+        ok = service.delete_template(tid)
+        return jsonify({"ok": ok})
 
     @app.get("/api/logs")
     @api
@@ -324,8 +367,33 @@ def create_app(service: Service) -> Flask:
     @app.delete("/api/layouts/<lid>")
     @api
     def layout_delete(lid):
-        ok = service.store.delete_layout(lid)
-        return jsonify({"ok": ok})
+        permanent = request.args.get("permanent") in ("1", "true", "yes", "on")
+        ok = service.store.delete_layout(lid, permanent=permanent)
+        return jsonify({"ok": ok, "trashed": bool(ok and not permanent)})
+
+    @app.get("/api/trash")
+    @api
+    def trash_list():
+        return no_cache(jsonify({"ok": True, "items": service.store.list_trash()}))
+
+    @app.post("/api/trash/<tid>/restore")
+    @api
+    def trash_restore(tid):
+        lay = service.store.restore_trash(tid)
+        with service.devices_lock:
+            for h in service.devices.values():
+                h.dirty.set()
+        return jsonify({"ok": True, "layout": lay})
+
+    @app.delete("/api/trash/<tid>")
+    @api
+    def trash_purge(tid):
+        return jsonify({"ok": service.store.purge_trash(tid)})
+
+    @app.post("/api/trash/empty")
+    @api
+    def trash_empty():
+        return jsonify({"ok": True, "removed": service.store.empty_trash()})
 
     @app.get("/api/layouts/<lid>/preview.png")
     @api

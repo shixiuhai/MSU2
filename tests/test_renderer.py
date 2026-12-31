@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 from msu2_web import defaults as D
 from msu2_web import protocol as p
 from msu2_web import renderer as R
-from msu2_web.layouts import validate_layout, validate_widget
+from msu2_web.layouts import WIDGET_TYPES, validate_layout, validate_widget
 from msu2_web.metrics import human_bytes, human_duration, human_rate
 
 
@@ -179,6 +179,62 @@ class TransformTests(unittest.TestCase):
         out = R.transform_for_device(img, 160, 80)
         self.assertEqual(out.size, (160, 80))
         self.assertEqual(out.getpixel((5, 5)), (10, 20, 30))
+
+
+class TemplateCatalogTests(unittest.TestCase):
+    """v2.1: categorized built-in template library (39 templates)."""
+
+    def test_catalog_size_and_metadata(self):
+        tpls = D.get_templates()
+        self.assertGreaterEqual(len(tpls), 35)
+        self.assertEqual(len({t["id"] for t in tpls}), len(tpls), "unique template ids")
+        self.assertEqual(set(t["category"] for t in tpls), set(D.TEMPLATE_CATEGORIES))
+        for cat in D.TEMPLATE_CATEGORIES:
+            n = sum(1 for t in tpls if t["category"] == cat)
+            self.assertGreaterEqual(n, 3, f"category {cat} should have >=3 templates")
+        for t in tpls:
+            self.assertTrue(t["id"].startswith("tpl-"), t["id"])
+            self.assertTrue(t["builtin"])
+            self.assertIsInstance(t["description"], str)
+            self.assertGreaterEqual(len(t["description"]), 4, t["id"])
+            self.assertEqual(t["widget_count"], len(t["widgets"]), t["id"])
+            self.assertIn((t["width"], t["height"]), ((160, 80), (80, 160)), t["id"])
+        # both orientations well represented
+        land = [t for t in tpls if (t["width"], t["height"]) == (160, 80)]
+        port = [t for t in tpls if (t["width"], t["height"]) == (80, 160)]
+        self.assertGreaterEqual(len(land), 20)
+        self.assertGreaterEqual(len(port), 10)
+
+    def test_catalog_covers_every_widget_type(self):
+        types_used = set()
+        for t in D.get_templates():
+            types_used.update(w.get("type") for w in t["widgets"])
+        self.assertEqual(types_used, set(WIDGET_TYPES))
+
+    def test_every_template_renders_within_canvas(self):
+        m = sample_metrics()
+        for t in D.get_templates():
+            for w in t["widgets"]:
+                self.assertGreaterEqual(w["x"], 0, (t["id"], w["id"]))
+                self.assertGreaterEqual(w["y"], 0, (t["id"], w["id"]))
+                self.assertLessEqual(w["x"] + w["w"], t["width"], (t["id"], w["id"]))
+                self.assertLessEqual(w["y"] + w["h"], t["height"], (t["id"], w["id"]))
+                self.assertGreaterEqual(w["w"], 1, (t["id"], w["id"]))
+                self.assertGreaterEqual(w["h"], 1, (t["id"], w["id"]))
+            img = R.render_layout(t, m)
+            self.assertEqual(img.size, (t["width"], t["height"]), t["id"])
+            self.assertGreater(int(np.asarray(img).sum()), 0, t["id"])
+            # preview_image must produce a clean 2:1 / 1:2 scaled image
+            prev = R.preview_image(t, m, scale=2)
+            self.assertEqual(prev.size, (t["width"] * 2, t["height"] * 2), t["id"])
+
+    def test_get_templates_returns_isolated_copies(self):
+        a = D.get_templates()
+        a[0]["widgets"][0]["x"] = 999
+        a[0]["name"] = "mutated"
+        b = D.get_templates()
+        self.assertNotEqual(b[0]["name"], "mutated")
+        self.assertNotEqual(b[0]["widgets"][0]["x"], 999)
 
 
 if __name__ == "__main__":

@@ -94,8 +94,20 @@ async function cleanupArtifacts() {
     if ((p.name || "").startsWith("e2e-")) await api("/api/pages/" + encodeURIComponent(p.id), { method: "DELETE" }).catch(() => {});
   }
   for (const l of st.layouts || []) {
-    if ((l.name || "").startsWith("e2e-") || (l.name || "").startsWith("模板 · ") && (l.id || "").startsWith("tpl")) {
-      await api("/api/layouts/" + encodeURIComponent(l.id), { method: "DELETE" }).catch(() => {});
+    if ((l.name || "").startsWith("e2e-")) {
+      await api("/api/layouts/" + encodeURIComponent(l.id) + "?permanent=1", { method: "DELETE" }).catch(() => {});
+    }
+  }
+  const tr = await api("/api/trash").catch(() => ({ items: [] }));
+  for (const it of tr.items || []) {
+    if ((it.name || "").startsWith("e2e-") || (it.id || "").startsWith("e2e-")) {
+      await api("/api/trash/" + encodeURIComponent(it.trash_id), { method: "DELETE" }).catch(() => {});
+    }
+  }
+  const tpls = await api("/api/templates").catch(() => ({ templates: [] }));
+  for (const t of tpls.templates || []) {
+    if (!t.builtin && (t.name || "").startsWith("e2e-")) {
+      await api("/api/templates/" + encodeURIComponent(t.id), { method: "DELETE" }).catch(() => {});
     }
   }
 }
@@ -205,7 +217,15 @@ async function main() {
       return i && i.complete && i.naturalWidth > 0;
     })), 8000);
     assert((await page.locator("#widgetLayer .wbox").count()) === 8, "overview has 8 widget boxes");
-    assert(!(await page.locator("#screenDock").getAttribute("class")).includes("hidden"), "dock visible in editor");
+    assert((await page.locator("#screenDock").getAttribute("class")).includes("hidden"), "dock hidden in editor (canvas replaces it)");
+    const fit = await page.evaluate(() => {
+      const w = document.querySelector("#canvasWrap").getBoundingClientRect();
+      const s = document.querySelector("#canvasStage").getBoundingClientRect();
+      return { ww: w.width, wh: w.height, sw: s.width, sh: s.height, label: document.querySelector("#edZoomLabel").textContent };
+    });
+    assert(fit.ww <= fit.sw && fit.wh <= fit.sh, "canvas auto-fits stage at 1440: " + JSON.stringify(fit));
+    assert(fit.ww === 640 && fit.wh === 320, "fit zoom is 4x at 1440: " + JSON.stringify(fit));
+    assert((await page.locator("#editorSideBody .palette-add").count()) === 12, "12 palette components");
     await page.screenshot({ path: SHOT_DIR + "/02-editor.png" });
   });
 
@@ -284,6 +304,67 @@ async function main() {
     await until(async () => (await page.evaluate(() => document.querySelector("#canvasWrap").style.height)) === "320px", 3000);
   });
 
+  await step("editor: align buttons + edge snap guides + undo", async () => {
+    // select the text widget (first box, x=8) and center it horizontally
+    const textBox = page.locator("#widgetLayer .wbox").first();
+    await textBox.click({ position: { x: 10, y: 10 } });
+    await page.waitForTimeout(200);
+    const wText = Number(await page.inputValue('#propsBody [data-prop="w"]'));
+    const xBefore = Number(await page.inputValue('#propsBody [data-prop="x"]'));
+    await page.click('[data-align="hcenter"]');
+    const xCenter = Number(await page.inputValue('#propsBody [data-prop="x"]'));
+    assert(xCenter === Math.round((160 - wText) / 2), `hcenter x=${xCenter} w=${wText}`);
+    await page.click("#edUndo");
+    assert(Number(await page.inputValue('#propsBody [data-prop="x"]')) === xBefore, "undo align");
+    // drag the text box left so its left edge snaps to canvas 0 (raw x would be 1)
+    const box = page.locator("#widgetLayer .wbox.selected");
+    const bb = await box.boundingBox();
+    await page.mouse.move(bb.x + 30, bb.y + 15);
+    await page.mouse.down();
+    await page.mouse.move(bb.x + 30 - 28, bb.y + 15, { steps: 4 });
+    await page.waitForTimeout(120);
+    const guides = await page.locator("#guideLayer .guide").count();
+    await page.mouse.up();
+    assert(guides >= 1, "alignment guide shown while dragging");
+    assert(Number(await page.inputValue('#propsBody [data-prop="x"]')) === 0, "snapped to left edge 0");
+    await page.click("#edUndo");
+    await page.waitForTimeout(150);
+    assert(Number(await page.inputValue('#propsBody [data-prop="x"]')) === xBefore, "undo snap");
+  });
+
+  await step("editor: layers tab selects, reorders and hides widgets", async () => {
+    await page.click('[data-etab="layers"]');
+    await page.waitForSelector("#layerList .layer-item");
+    assert((await page.locator(".layer-item").count()) === 2, "2 layer rows");
+    await page.locator(".layer-item").first().click();
+    await page.waitForTimeout(150);
+    assert((await page.locator(".layer-item.selected").count()) === 1, "layer selection highlighted");
+    await page.locator(".layer-item").first().locator('[data-layer-act="toggle"]').click();
+    await until(async () => (await page.locator(".wbox.is-hidden").count()) === 1, 3000);
+    await page.locator(".layer-item").first().locator('[data-layer-act="toggle"]').click();
+    await until(async () => (await page.locator(".wbox.is-hidden").count()) === 0, 3000);
+    // move selected layer down one position
+    const firstId = await page.locator(".layer-item").first().getAttribute("data-layer-id");
+    await page.locator(".layer-item").first().locator('[data-layer-act="down"]').click();
+    await page.waitForTimeout(200);
+    assert((await page.locator(".layer-item").nth(1).getAttribute("data-layer-id")) === firstId, "layer moved down");
+    await page.click("#edUndo");
+    await page.click('[data-etab="palette"]');
+    await page.waitForSelector('[data-add="metric"]');
+  });
+
+  await step("editor: real-device preview toggle", async () => {
+    await page.click('[data-preview-mode="sim"]');
+    await until(async () => (await page.evaluate(() => {
+      const i = document.querySelector("#editorPreview");
+      return i && i.complete && i.naturalWidth > 0 && i.src.startsWith("blob:");
+    })), 5000);
+    await page.waitForTimeout(300);
+    await page.click('[data-preview-mode="live"]');
+    await page.waitForTimeout(300);
+    assert((await page.locator('[data-preview-mode="live"]').getAttribute("class")).includes("active"), "live mode active");
+  });
+
   await step("editor: save layout and apply to device", async () => {
     await page.click('[data-ed="save"]');
     await until(async () => !(await page.locator("#edDirty").isVisible()), 5000);
@@ -302,7 +383,81 @@ async function main() {
     await page.screenshot({ path: SHOT_DIR + "/03-editor-applied.png" });
   });
 
-  await step("editor: delete layout via UI (after removing page)", async () => {
+  await step("templates: open library, filter by category, search", async () => {
+    await page.click('[data-open-templates]');
+    await page.waitForSelector("#bigModal .tpl-card");
+    await until(async () => (await page.locator(".tpl-card").count()) >= 35, 8000);
+    const allCount = await page.locator(".tpl-card").count();
+    assert(allCount >= 35, "template library has >= 35 built-in templates, got " + allCount);
+    assert((await page.locator("#tplCats .chip").allInnerTexts()).some((t) => t.trim() === "监控"), "category chips");
+    await page.click('#tplCats [data-tplcat="时钟"]');
+    await page.waitForTimeout(250);
+    assert((await page.locator(".tpl-card").count()) === 5, "clock category has 5 templates");
+    await page.fill("#tplSearch", "竖屏");
+    await page.waitForTimeout(250);
+    assert((await page.locator(".tpl-card").count()) === 2, "search narrows to 2 portrait clocks");
+    await page.fill("#tplSearch", "");
+    await page.waitForTimeout(200);
+    // wait for previews to load lazily (at least the first visible ones)
+    await until(async () => (await page.evaluate(() => [...document.querySelectorAll(".tpl-thumb")].filter((i) => i.complete && i.naturalWidth > 0).length)) >= 3, 8000);
+    await page.screenshot({ path: SHOT_DIR + "/09-templates.png" });
+  });
+
+  await step("templates: create layout from template with provenance", async () => {
+    await page.click('#tplCats [data-tplcat="时钟"]');
+    await page.waitForTimeout(200);
+    await page.click('[data-tpl-use="tpl-clock"]');
+    await page.waitForSelector("#modalInput");
+    const defName = await page.inputValue("#modalInput");
+    assert(defName === "大时钟 副本", "default copy name: " + defName);
+    await page.fill("#modalInput", "e2e-tpl-layout");
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => (await page.inputValue("#edName")) === "e2e-tpl-layout", 6000);
+    const st = await getState();
+    const lay = st.layouts.find((l) => l.name === "e2e-tpl-layout");
+    assert(lay && lay.template_id === "tpl-clock", "layout records template_id");
+    const full = await getLayout(lay.id);
+    assert(full.template_id === "tpl-clock" && full.template_name === "大时钟", "template provenance saved");
+    assert(full.width === 160 && full.height === 80 && full.widgets.length >= 3, "template layout copied");
+    assert((await page.locator("#widgetLayer .wbox").count()) === full.widgets.length, "boxes rendered for template layout");
+    const tplNow = (await api("/api/templates")).templates.find((t) => t.id === "tpl-clock");
+    assert(tplNow && tplNow.usage >= 1, "template usage count incremented");
+    assert((await page.locator("#bigModal").getAttribute("class")).includes("hidden"), "library closed after use");
+    // click empty canvas to show layout properties incl. provenance
+    await page.locator("#canvasWrap").click({ position: { x: 4, y: 4 } }).catch(() => {});
+    await page.waitForTimeout(250);
+    assert((await page.locator("#propsBody").innerText()).includes("来自模板"), "inspector shows template provenance");
+    await page.screenshot({ path: SHOT_DIR + "/10-editor-template-layout.png" });
+  });
+
+  await step("templates: save current layout as custom template and delete it", async () => {
+    await page.click('[data-save-template]');
+    await page.waitForSelector("#tplSaveName");
+    await page.fill("#tplSaveName", "e2e-template");
+    await page.selectOption("#tplSaveCat", "自定义");
+    await page.fill("#tplSaveDesc", "e2e 自定义模板");
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => (await api("/api/templates")).templates.some((t) => t.name === "e2e-template" && !t.builtin), 5000);
+    const custom = (await api("/api/templates")).templates.find((t) => t.name === "e2e-template");
+    assert(custom.widget_count >= 3, "custom template keeps widgets");
+    await page.click('[data-open-templates]');
+    await page.waitForSelector("#bigModal .tpl-card");
+    await page.click('#tplCats [data-tplcat="自定义"]');
+    await page.waitForTimeout(250);
+    const card = page.locator(".tpl-card", { hasText: "e2e-template" });
+    assert((await card.count()) === 1, "custom template card visible under 自定义");
+    await card.locator("[data-tpl-del]").click();
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => !(await api("/api/templates")).templates.some((t) => t.name === "e2e-template"), 5000);
+    await page.click('#bigModal [data-close-big]');
+    // clean up the template-created layout via API (permanent)
+    const st = await getState();
+    const lay = st.layouts.find((l) => l.name === "e2e-tpl-layout");
+    if (lay) await api("/api/layouts/" + encodeURIComponent(lay.id) + "?permanent=1", { method: "DELETE" });
+  });
+
+  await step("editor: delete layout to trash, restore, then purge", async () => {
     if (e2ePageId) { await api("/api/pages/" + encodeURIComponent(e2ePageId), { method: "DELETE" }); e2ePageId = null; }
     if (e2eLayoutId) {
       await api("/api/devices/" + encodeURIComponent((await getDev()).id) + "/page", { method: "POST", json: { page_id: "overview" } });
@@ -318,6 +473,27 @@ async function main() {
     await page.waitForSelector('#modal [data-m="ok"]');
     await page.click('#modal [data-m="ok"]');
     await until(async () => !(await getState()).layouts.some((l) => l.id === e2eLayoutId), 5000);
+    const tr = await api("/api/trash");
+    assert(tr.items.some((it) => it.name === "e2e-layout"), "deleted layout is in trash");
+    // restore via UI
+    await page.click("[data-open-trash]");
+    await page.waitForSelector(".trash-item");
+    await page.locator(".trash-item", { hasText: "e2e-layout" }).locator("[data-trash-restore]").click();
+    await until(async () => (await page.inputValue("#edName")) === "e2e-layout", 6000);
+    assert((await getState()).layouts.some((l) => l.id === e2eLayoutId), "restored layout back in list");
+    assert((await api("/api/trash")).items.length === 0, "trash empty after restore");
+    // delete again and purge permanently via UI
+    await page.click('[data-ed="del"]');
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => !(await getState()).layouts.some((l) => l.id === e2eLayoutId), 5000);
+    await page.click("[data-open-trash]");
+    await page.waitForSelector(".trash-item");
+    await page.locator(".trash-item", { hasText: "e2e-layout" }).locator("[data-trash-purge]").click();
+    await page.waitForSelector('#modal [data-m="ok"]');
+    await page.click('#modal [data-m="ok"]');
+    await until(async () => !(await api("/api/trash")).items.some((it) => it.name === "e2e-layout"), 5000);
+    await page.click('#bigModal [data-close-big]');
     e2eLayoutId = null;
   });
 
@@ -420,10 +596,12 @@ async function main() {
     await page.waitForSelector('#modal [data-m="ok"]');
     await page.click('#modal [data-m="ok"]');
     await until(async () => !(await getState()).pages.some((p) => p.id === pg.id), 5000);
+    await until(async () => (await page.locator(`.page-row[data-pid="${pg.id}"]`).count()) === 0, 5000);
     await api("/api/devices/" + encodeURIComponent((await getDev()).id) + "/page", { method: "POST", json: { page_id: "overview" } });
   });
 
   await step("pages: rotation settings save", async () => {
+    await page.waitForTimeout(200);
     await page.evaluate(() => {
       document.querySelector("#pgRotInterval").value = "6";
       document.querySelector("#pgRefresh").value = "1";
@@ -508,7 +686,8 @@ async function main() {
       await page.click(`.nav-item[data-nav="${v}"]`);
       await page.waitForTimeout(250);
       const cls = await page.locator("#screenDock").getAttribute("class");
-      assert(!cls.includes("hidden"), `dock visible on ${v}`);
+      if (v === "editor") assert(cls.includes("hidden"), "dock hidden in editor (canvas has its own preview)");
+      else assert(!cls.includes("hidden"), `dock visible on ${v}`);
     }
     await page.screenshot({ path: SHOT_DIR + "/07-api.png" });
   });
@@ -521,7 +700,44 @@ async function main() {
   });
 
   // ------------------------------------------------------------------
-  // 7. responsive smoke
+  // 7. light / dark theme
+  // ------------------------------------------------------------------
+  console.log("\n== 主题（亮 / 暗） ==");
+  await step("theme: toggle to light, persist across reload, screenshots", async () => {
+    await page.click("#themeToggle");
+    await until(async () => (await page.evaluate(() => document.documentElement.dataset.theme)) === "light", 3000);
+    await page.waitForTimeout(350);
+    const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert(bg !== "rgb(10, 12, 17)", "light background applied: " + bg);
+    const panel = await page.evaluate(() => getComputedStyle(document.querySelector(".card")).backgroundColor);
+    assert(panel === "rgb(255, 255, 255)", "light surface is white: " + panel);
+    await page.click('.nav-item[data-nav="dashboard"]');
+    await page.waitForTimeout(900);
+    await page.screenshot({ path: SHOT_DIR + "/11-dashboard-light.png" });
+    await page.click('.nav-item[data-nav="editor"]');
+    await page.waitForTimeout(900);
+    await page.screenshot({ path: SHOT_DIR + "/12-editor-light.png" });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+    assert((await page.evaluate(() => document.documentElement.dataset.theme)) === "light", "light theme persisted after reload");
+    assert((await page.evaluate(() => localStorage.getItem("msu2_theme"))) === "light", "theme stored in localStorage");
+  });
+
+  await step("theme: settings segmented control (auto / dark) restores default", async () => {
+    await page.click('.nav-item[data-nav="settings"]');
+    await page.waitForSelector("#themeSeg");
+    await page.click('button[data-theme-pref="auto"]');
+    await until(async () => (await page.evaluate(() => document.documentElement.dataset.themePref)) === "auto", 3000);
+    assert((await page.evaluate(() => localStorage.getItem("msu2_theme"))) === "auto", "auto preference saved");
+    await page.click('button[data-theme-pref="dark"]');
+    await until(async () => (await page.evaluate(() => document.documentElement.dataset.theme)) === "dark", 3000);
+    assert((await page.locator('button[data-theme-pref="dark"]').getAttribute("class")).includes("active"), "dark button active");
+    assert(!(await page.evaluate(() => document.documentElement.classList.contains("active"))), "html element not styled active");
+    await page.screenshot({ path: SHOT_DIR + "/13-settings-dark.png" });
+  });
+
+  // ------------------------------------------------------------------
+  // 8. responsive smoke
   // ------------------------------------------------------------------
   console.log("\n== 响应式 ==");
   await step("mobile viewport renders dashboard without console errors", async () => {
@@ -531,6 +747,22 @@ async function main() {
     assert(await page.locator("#livePreview").isVisible(), "preview visible on mobile");
     await page.screenshot({ path: SHOT_DIR + "/08-mobile.png" });
     await page.setViewportSize({ width: 1440, height: 1050 });
+  });
+
+  await step("mobile viewport renders editor without horizontal overflow", async () => {
+    await page.setViewportSize({ width: 420, height: 900 });
+    await page.click('.nav-item[data-nav="editor"]');
+    await page.waitForSelector(".editor-bar");
+    await page.waitForTimeout(700);
+    const ok = await page.evaluate(() => {
+      const stage = document.querySelector("#canvasStage").getBoundingClientRect();
+      const insp = document.querySelector(".inspector").getBoundingClientRect();
+      return { stageW: stage.width, inspW: insp.width, docW: document.documentElement.scrollWidth, vw: window.innerWidth };
+    });
+    assert(ok.stageW > 200 && ok.inspW > 200, "canvas + inspector visible on mobile: " + JSON.stringify(ok));
+    await page.screenshot({ path: SHOT_DIR + "/14-mobile-editor.png" });
+    await page.setViewportSize({ width: 1440, height: 1050 });
+    await page.waitForTimeout(300);
   });
 
   // ------------------------------------------------------------------

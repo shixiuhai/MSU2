@@ -2,16 +2,18 @@
  *
  * Sections:
  *   1. helpers / API / toast / modal
- *   2. global state & polling
- *   3. header, navigation, persistent virtual-screen dock
- *   4. dashboard view
- *   5. layout editor view (drag & resize, properties, live preview, undo/redo)
- *   6. media library view
- *   7. pages & rotation view
- *   8. device info view (SFR / flash / logs / offline slots)
- *   9. settings view
- *  10. API reference view
- *  11. bootstrap & global event delegation
+ *   2. theme (dark / light / auto)
+ *   3. global state & polling
+ *   4. header, navigation, persistent virtual-screen dock
+ *   5. dashboard view
+ *   6. layout editor view (palette, layers, canvas, inspector, undo/redo, guides)
+ *   7. template library & trash (自定义模板 / 回收站)
+ *   8. media library view
+ *   9. pages & rotation view
+ *  10. device info view (SFR / flash / logs / offline slots)
+ *  11. settings view
+ *  12. API reference view
+ *  13. bootstrap & global event delegation
  */
 "use strict";
 
@@ -44,6 +46,11 @@ function fmtAge(sec) {
   if (sec == null) return "—";
   return sec < 60 ? sec.toFixed(1) + "s" : Math.floor(sec / 60) + "m" + String(Math.floor(sec % 60)).padStart(2, "0") + "s";
 }
+function fmtTimeAgo(ts) {
+  if (!ts) return "—";
+  const dt = new Date(ts * 1000);
+  return dt.toLocaleString();
+}
 
 let toastTimer = null;
 function toast(msg, isErr = false) {
@@ -52,7 +59,7 @@ function toast(msg, isErr = false) {
   t.textContent = msg;
   t.className = "toast show" + (isErr ? " err" : "");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = "toast"; }, 2800);
+  toastTimer = setTimeout(() => { t.className = "toast"; }, isErr ? 3800 : 2800);
 }
 
 async function api(path, opts = {}) {
@@ -73,6 +80,14 @@ async function api(path, opts = {}) {
   }
   if (ct.includes("application/json")) return r.json();
   return r;
+}
+
+function closeModal() {
+  const m = $("#modal");
+  if (!m) return;
+  m.classList.add("hidden");
+  m.innerHTML = "";
+  m.onclick = null;
 }
 
 function modalConfirm(title, text, okLabel = "确定", danger = false) {
@@ -112,12 +127,54 @@ function modalPrompt(title, text, value = "") {
 }
 
 /* ======================================================================
- * 2. global state & polling
+ * 2. theme (dark / light / auto)
+ * ==================================================================== */
+const THEME_KEY = "msu2_theme";
+
+function themePref() {
+  try { return localStorage.getItem(THEME_KEY) || "dark"; } catch (e) { return "dark"; }
+}
+function resolvedTheme(pref = themePref()) {
+  if (pref === "auto") {
+    return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+  }
+  return pref === "light" ? "light" : "dark";
+}
+function applyTheme() {
+  const pref = themePref();
+  const theme = resolvedTheme(pref);
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.themePref = pref;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", theme === "dark" ? "#0a0c11" : "#eef2f7");
+  const btn = $("#themeToggle");
+  if (btn) btn.title = theme === "dark" ? "切换到浅色模式" : "切换到深色模式";
+  $$("button[data-theme-pref]").forEach((b) => b.classList.toggle("active", b.dataset.themePref === pref));
+}
+function setThemePref(pref) {
+  try { localStorage.setItem(THEME_KEY, pref); } catch (e) { /* ignore */ }
+  applyTheme();
+}
+function initTheme() {
+  applyTheme();
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const handler = () => { if (themePref() === "auto") applyTheme(); };
+    if (mq.addEventListener) mq.addEventListener("change", handler);
+    else if (mq.addListener) mq.addListener(handler);
+  }
+}
+
+/* ======================================================================
+ * 3. global state & polling
  * ==================================================================== */
 const S = {
   state: null,
   metrics: null,
   templates: null,
+  templateCategories: [],
+  tplFilter: "全部",
+  tplQuery: "",
   deviceId: localStorage.getItem("msu2_device") || null,
   view: "dashboard",
   // editor
@@ -125,20 +182,23 @@ const S = {
   layoutDirty: false,
   selectedWid: null,
   zoom: 4,
+  zoomMode: "fit",
   snap: 1,
+  editorTab: localStorage.getItem("msu2_editor_tab") || "palette",
+  previewMode: "live",
   history: [],
   future: [],
   editorPreviewUrl: null,
   previewTimer: null,
   editSnap: null,
-  editorLiveTimer: null,
+  trashCount: 0,
   // media / device / settings
   mediaSel: new Set(),
   sfr: null,
   flash: null,
   logs: null,
   dockObjUrl: null,
-  dockCollapsed: false,
+  dockCollapsed: localStorage.getItem("msu2_dock_collapsed") === "1",
   settingsPreview: null,
 };
 
@@ -172,6 +232,32 @@ const WIDGET_NAMES = {
   image: "图片", rect: "色块",
 };
 
+/* inline SVG icon set (kept local; no external assets) */
+const ICON_PATHS = {
+  metric: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15v-4M12 16V8M17 13v-2"/>',
+  text: '<path d="M5 6h14M12 6v13M9 19h6"/>',
+  clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+  process: '<path d="M4 7h4M10 7h10M4 12h7M10 12h10M4 17h5M10 17h10"/>',
+  sparkline: '<path d="M3 17l5-6 4 3 5-8 4 4"/>',
+  bar: '<rect x="3" y="6" width="18" height="4" rx="1"/><rect x="3" y="14" width="12" height="4" rx="1"/>',
+  gauge: '<path d="M4 16a8 8 0 1 1 16 0"/><path d="M12 16l4-5"/>',
+  list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+  marquee: '<path d="M3 12h18M6 8l-3 4 3 4M18 8l3 4-3 4"/>',
+  qr: '<rect x="4" y="4" width="6" height="6"/><rect x="14" y="4" width="6" height="6"/><rect x="4" y="14" width="6" height="6"/><path d="M14 14h3v3h-3zM19 19h1"/>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5-9 9"/>',
+  rect: '<rect x="4" y="6" width="16" height="12" rx="2"/>',
+};
+function widIcon(type) {
+  return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[type] || ICON_PATHS.text}</svg>`;
+}
+const ICON_LAYOUT = '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 20h18M8 16v4M16 16v4"/></svg>';
+const ICON_COPY = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+const ICON_EYE = '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/></svg>';
+const ICON_EYE_OFF = '<svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.2A10 10 0 0 1 12 6c6.5 0 10 6 10 6a17 17 0 0 1-3.2 4.1M6.5 7.6A16 16 0 0 0 2 12s3.5 6 10 6a9.8 9.8 0 0 0 4.4-1"/></svg>';
+const ICON_UNDO = '<svg viewBox="0 0 24 24"><path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 0 12h-2"/></svg>';
+const ICON_REDO = '<svg viewBox="0 0 24 24"><path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 0 0 0 12h2"/></svg>';
+
 function currentDevice() {
   const list = (S.state && S.state.devices) || [];
   return list.find((d) => d.id === S.deviceId) || list[0] || null;
@@ -193,7 +279,13 @@ async function loadState() {
     else if (S.view === "media") tickMedia();
     else if (S.view === "pages") tickPages();
     else if (S.view === "device") tickDevice();
-    refreshDock();
+    if (S.view === "settings" && $("#devFlip")) {
+      const ov = settingsOverridesFromForm();
+      refreshDock(ov);
+      updateDockBadge(ov);
+    } else {
+      refreshDock();
+    }
   } catch (e) {
     const pill = $("#connPill");
     if (pill) { pill.className = "pill bad"; pill.innerHTML = '<span class="dot"></span><span>服务不可达</span>'; }
@@ -208,7 +300,7 @@ async function loadMetrics() {
 }
 
 /* ======================================================================
- * 3. header / navigation / persistent virtual-screen dock
+ * 4. header / navigation / persistent virtual-screen dock
  * ==================================================================== */
 function renderHeader() {
   const dev = currentDevice();
@@ -271,7 +363,9 @@ function refreshDock(overrides) {
   ensureDock();
   const dock = $("#screenDock");
   const dev = currentDevice();
-  if (S.view === "dashboard" || !dev) { dock.classList.add("hidden"); return; }
+  // In the layout editor the canvas itself is the live preview; a floating dock
+  // would cover the inspector, so it stays hidden there.
+  if (S.view === "dashboard" || S.view === "editor" || !dev) { dock.classList.add("hidden"); return; }
   dock.classList.remove("hidden");
   dock.classList.toggle("collapsed", S.dockCollapsed);
   const badge = $("#dockBadge");
@@ -283,30 +377,8 @@ function refreshDock(overrides) {
   badge.textContent = tags.join(" · ");
   const page = currentPageOf(dev);
   $("#dockFoot").textContent = `${dev.name} · ${page ? page.name : "无页面"}`;
-  if (S.view === "editor") { refreshDockFromLayout(); return; }
   const img = $("#dockImg");
   if (img) img.src = simulatedUrl(overrides) || "";
-}
-
-/** Editor dock: simulate the draft layout as the real device would show it. */
-async function refreshDockFromLayout() {
-  if (S.view !== "editor" || !S.layout) return;
-  const dev = currentDevice();
-  const body = { layout: S.layout, device_id: dev ? dev.id : "" };
-  try {
-    const r = await fetch("/api/simulated?scale=2", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-    });
-    if (!r.ok) return;
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const img = $("#dockImg");
-    if (img) {
-      img.src = url;
-      if (S.dockObjUrl) URL.revokeObjectURL(S.dockObjUrl);
-      S.dockObjUrl = url;
-    }
-  } catch (e) { /* ignore */ }
 }
 
 function switchView(name) {
@@ -317,6 +389,7 @@ function switchView(name) {
   renderHeader();
   const root = $("#viewRoot");
   root.scrollTop = 0;
+  root.classList.toggle("editor-root", name === "editor");
   if (name === "dashboard") renderDashboard();
   else if (name === "editor") openEditor();
   else if (name === "media") renderMedia();
@@ -328,7 +401,7 @@ function switchView(name) {
 }
 
 /* ======================================================================
- * 4. dashboard view
+ * 5. dashboard view
  * ==================================================================== */
 function renderDashboard() {
   const root = $("#viewRoot");
@@ -493,9 +566,13 @@ function tickMetrics() {
   if (mm) mm.innerHTML = mk(m.top_mem, "mem");
 }
 
+
 /* ======================================================================
- * 5. layout editor view
+ * 6. layout editor view
  * ==================================================================== */
+const COLOR_PRESETS = ["#ffffff", "#e8edf5", "#8b96a8", "#5eead4", "#34d399", "#38bdf8",
+  "#fbbf24", "#fb923c", "#f472b6", "#a78bfa", "#000000"];
+
 function newLayoutId(name) {
   const base = String(name || "layout").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "layout";
   return base + "-" + Math.random().toString(36).slice(2, 6);
@@ -521,12 +598,34 @@ function defaultWidget(type) {
   }
 }
 
+function layerLabel(w) {
+  switch (w.type) {
+    case "metric": case "bar": case "gauge": case "sparkline":
+      return (WIDGET_NAMES[w.type] || w.type) + " · " + (w.label || w.metric || "");
+    case "text": return "文本 · " + String(w.text || "").slice(0, 16);
+    case "process": return "进程榜 · " + (w.sort === "mem" ? "内存" : "CPU");
+    case "list": return "列表 · " + (w.source === "sensors" ? "传感器" : "磁盘");
+    case "marquee": return "跑马灯 · " + String(w.text || "").slice(0, 12);
+    case "clock": return "时钟 · " + (w.format || "%H:%M");
+    case "qr": return "二维码";
+    case "image": return "图片";
+    case "rect": return "色块";
+    default: return widgetTag(w);
+  }
+}
+
 function widgetTag(w) {
   const name = WIDGET_NAMES[w.type] || w.type;
   if (["metric", "bar", "gauge", "sparkline"].includes(w.type)) return name + " · " + (w.metric || "");
   if (w.type === "text") return name + " · " + String(w.text || "").slice(0, 14);
   if (w.type === "process") return name + " · " + (w.sort || "cpu");
   return name;
+}
+
+function layoutSelectOptionsHtml(lay, layouts) {
+  const has = layouts.some((l) => l.id === lay.id);
+  const opts = has ? layouts : [{ id: lay.id, name: lay.name, width: lay.width, height: lay.height }].concat(layouts);
+  return opts.map((l) => `<option value="${esc(l.id)}" ${l.id === lay.id ? "selected" : ""}>${esc(l.name)} (${l.width}×${l.height})</option>`).join("");
 }
 
 async function openEditor(layoutId) {
@@ -550,13 +649,13 @@ async function openEditor(layoutId) {
       }
     }
     S.selectedWid = null; S.history = []; S.future = []; S.layoutDirty = false;
+    S.zoomMode = "fit";
     localStorage.setItem("msu2_editor_layout", S.layout.id);
   }
-  if (!S.templates) {
-    try { S.templates = (await api("/api/templates")).templates; } catch (e) { S.templates = []; }
-  }
+  if (!S.templates) await ensureTemplates();
   renderEditor();
   refreshEditorPreview();
+  refreshTrashBadge();
 }
 
 function renderEditor() {
@@ -565,51 +664,84 @@ function renderEditor() {
   if (!lay) return;
   const layouts = (S.state && S.state.layouts) || [];
   const isPortrait = lay.width === 80 && lay.height === 160;
-  const selOptions = layouts.some((l) => l.id === lay.id)
-    ? layouts.map((l) => `<option value="${esc(l.id)}" ${l.id === lay.id ? "selected" : ""}>${esc(l.name)} (${l.width}×${l.height})</option>`).join("")
-    : `<option value="${esc(lay.id)}" selected>${esc(lay.name)} (${lay.width}×${lay.height})</option>`;
+  root.classList.add("editor-root");
   root.innerHTML = `
-  <div class="card editor-top">
-    <select id="edLayoutSel" title="切换布局">${selOptions}</select>
-    <input type="text" id="edName" class="layout-name" value="${esc(lay.name || "")}" placeholder="布局名称">
-    <button class="btn sm" data-ed="new">新建</button>
-    <button class="btn sm" data-ed="dup">复制</button>
-    <button class="btn sm danger" data-ed="del">删除</button>
-    <span class="seg" id="edOrient">
-      <button data-orient="160x80" class="${!isPortrait ? "active" : ""}">横屏 160×80</button>
-      <button data-orient="80x160" class="${isPortrait ? "active" : ""}">竖屏 80×160</button>
-    </span>
-    <span class="seg" id="edZoom">${[4, 5, 6].map((z) => `<button data-zoom="${z}" class="${S.zoom === z ? "active" : ""}">${z}×</button>`).join("")}</span>
-    <span class="seg" id="edSnap">${[1, 2, 4].map((n) => `<button data-snap="${n}" class="${S.snap === n ? "active" : ""}">吸附${n}</button>`).join("")}</span>
-    <button class="btn sm" data-ed="undo" id="edUndo" title="撤销 (Ctrl+Z)">↶</button>
-    <button class="btn sm" data-ed="redo" id="edRedo" title="重做 (Ctrl+Y)">↷</button>
-    <span class="spacer"></span>
-    <span class="badge warn hidden" id="edDirty">未保存</span>
-    <button class="btn" data-ed="save">保存</button>
-    <button class="btn primary" data-ed="apply">保存并应用</button>
-  </div>
-  <div class="editor-grid">
-    <aside class="card palette">
-      <h3>组件库</h3>
-      <div class="palette-grid">${PALETTE.map(([t, label]) => `<button class="palette-add" data-add="${t}">${esc(label)}</button>`).join("")}</div>
-      <h3>模板</h3>
-      <div class="tpl-list" id="tplList">${(S.templates || []).map((t, i) => `<button class="tpl-item" data-tpl="${i}">${esc(t.name)}</button>`).join("")}</div>
-    </aside>
-    <section class="card canvas-card">
-      <div class="canvas-stage"><div class="canvas-wrap" id="canvasWrap">
-        <img id="editorPreview" class="canvas-bg" alt="预览">
-        <div id="widgetLayer"></div>
-      </div></div>
-      <div class="canvas-help">拖拽移动 · 右下角缩放 · 方向键微调（Shift ×5）· Delete 删除 · Ctrl+Z 撤销 · 背景是真实数据实时预览</div>
-    </section>
-    <aside class="card props" id="propsPanel">
-      <h3>属性</h3>
-      <div id="propsBody"></div>
-    </aside>
+  <div class="editor-page">
+    <div class="editor-bar">
+      <div class="grp">
+        <select id="edLayoutSel" title="切换布局">${layoutSelectOptionsHtml(lay, layouts)}</select>
+        <input type="text" id="edName" class="layout-name" value="${esc(lay.name || "")}" placeholder="布局名称" title="布局名称">
+        <span class="badge warn hidden" id="edDirty">未保存</span>
+      </div>
+      <span class="bar-sep"></span>
+      <div class="grp">
+        <button class="btn sm" data-ed="new" title="新建空白布局">＋ 新建</button>
+        <button class="btn sm" data-ed="dup" title="复制当前布局">复制</button>
+        <button class="btn sm" data-open-templates title="打开模板库">模板库</button>
+        <button class="btn sm" data-open-trash title="回收站：恢复误删的布局">回收站<span class="badge hidden" id="trashCount" style="margin-left:2px"></span></button>
+        <button class="icon-btn danger" data-ed="del" title="移到回收站" aria-label="移到回收站">${ICON_TRASH}</button>
+      </div>
+      <span class="bar-sep"></span>
+      <div class="grp">
+        <span class="seg" id="edOrient">
+          <button data-orient="160x80" class="${!isPortrait ? "active" : ""}" title="横屏 160×80">横屏</button>
+          <button data-orient="80x160" class="${isPortrait ? "active" : ""}" title="竖屏 80×160">竖屏</button>
+        </span>
+      </div>
+      <span class="spacer"></span>
+      <div class="grp">
+        <button class="btn sm" data-ed="undo" id="edUndo" title="撤销 (Ctrl+Z)">${ICON_UNDO}</button>
+        <button class="btn sm" data-ed="redo" id="edRedo" title="重做 (Ctrl+Y)">${ICON_REDO}</button>
+        <button class="btn" data-ed="save" title="保存布局 (Ctrl+S)">保存</button>
+        <button class="btn primary" data-ed="apply" title="保存并把设备切到这个布局的页面">保存并应用</button>
+      </div>
+    </div>
+    <div class="editor-workspace">
+      <aside class="card side-panel">
+        <div class="panel-tabs">
+          <button class="panel-tab ${S.editorTab === "palette" ? "active" : ""}" data-etab="palette">组件库</button>
+          <button class="panel-tab ${S.editorTab === "layers" ? "active" : ""}" data-etab="layers">图层 <span class="count">${(lay.widgets || []).length}</span></button>
+        </div>
+        <div class="panel-body" id="editorSideBody"></div>
+      </aside>
+      <section class="editor-canvas-col">
+        <div class="canvas-stage" id="canvasStage">
+          <div class="canvas-wrap" id="canvasWrap">
+            <img id="editorPreview" class="canvas-bg" alt="预览">
+            <div id="widgetLayer"></div>
+            <div id="guideLayer"></div>
+            <div class="canvas-empty ${(lay.widgets || []).length ? "hidden" : ""}" id="canvasEmpty"><strong>空布局</strong><span>从左侧「组件库」点击或拖入组件<br>或点顶部「模板库」选一个成品开始</span></div>
+          </div>
+        </div>
+        <div class="canvas-tools">
+          <div class="tool-group"><span class="tool-label">预览</span>
+            <span class="seg" id="edPreviewMode">
+              <button data-preview-mode="live" class="${S.previewMode !== "sim" ? "active" : ""}" title="用实时主机数据渲染">实时数据</button>
+              <button data-preview-mode="sim" class="${S.previewMode === "sim" ? "active" : ""}" title="按当前设备的翻转/镜像/亮度模拟">真机效果</button>
+            </span>
+          </div>
+          <div class="tool-group"><span class="tool-label">网格吸附</span>
+            <span class="seg" id="edSnap">${[1, 2, 4].map((n) => `<button data-snap="${n}" class="${S.snap === n ? "active" : ""}" title="${n === 1 ? "不吸附网格（仍会吸附画布/组件边缘）" : "吸附到 " + n + " px 网格"}">${n === 1 ? "关" : n + "px"}</button>`).join("")}</span>
+          </div>
+          <span class="spacer"></span>
+          <div class="tool-group">
+            <span class="tool-label">缩放</span>
+            <button class="btn sm ${S.zoomMode === "fit" ? "active" : ""}" data-zoom-fit title="自动适应窗口">适应</button>
+            <span class="seg" id="edZoom">${[3, 4, 5, 6].map((z) => `<button data-zoom="${z}" title="${z} 倍">${z}×</button>`).join("")}</span>
+            <span class="badge" id="edZoomLabel"></span>
+          </div>
+        </div>
+      </section>
+      <aside class="card inspector" id="propsPanel">
+        <div class="inspector-head" id="inspectorHead"></div>
+        <div class="inspector-body" id="propsBody"></div>
+      </aside>
+    </div>
   </div>`;
   bindEditorEvents();
   updateCanvasSize();
   renderEditorChrome();
+  renderEditorSide();
   renderWidgetBoxes();
   renderProps();
 }
@@ -624,33 +756,91 @@ function bindEditorEvents() {
     openEditor(id);
   };
   const nameInp = $("#edName");
-  if (nameInp) nameInp.oninput = () => { S.layout.name = nameInp.value; markDirty(); };
+  if (nameInp) nameInp.oninput = () => { S.layout.name = nameInp.value; markDirty(); const p = $("#layPropName"); if (p && document.activeElement !== p) p.value = nameInp.value; };
   $$("[data-ed]", root).forEach((b) => { b.onclick = () => editorAction(b.dataset.ed); });
+  $$("[data-open-templates]", root).forEach((b) => { b.onclick = () => openTemplateLibrary(); });
+  $$("[data-open-trash]", root).forEach((b) => { b.onclick = () => openTrash(); });
+  $$("[data-save-template]", root).forEach((b) => { b.onclick = () => openSaveTemplateModal(); });
   $$("[data-orient]", root).forEach((b) => { b.onclick = () => setOrientation(b.dataset.orient); });
   $$("[data-zoom]", root).forEach((b) => {
-    b.onclick = () => {
-      S.zoom = Number(b.dataset.zoom);
-      $$("[data-zoom]", root).forEach((x) => x.classList.toggle("active", Number(x.dataset.zoom) === S.zoom));
-      updateCanvasSize(); renderWidgetBoxes(); refreshEditorPreview();
-    };
+    b.onclick = () => setEditorZoom(Number(b.dataset.zoom));
   });
+  const fitBtn = $("[data-zoom-fit]", root);
+  if (fitBtn) fitBtn.onclick = () => { S.zoomMode = "fit"; updateCanvasSize(); renderWidgetBoxes(); refreshEditorPreview(); };
   $$("[data-snap]", root).forEach((b) => {
     b.onclick = () => {
       S.snap = Number(b.dataset.snap);
       $$("[data-snap]", root).forEach((x) => x.classList.toggle("active", Number(x.dataset.snap) === S.snap));
     };
   });
-  $$("[data-add]", root).forEach((b) => { b.onclick = () => addWidget(b.dataset.add); });
-  $$("[data-tpl]", root).forEach((b) => { b.onclick = () => applyTemplate(Number(b.dataset.tpl)); });
+  $$("[data-preview-mode]", root).forEach((b) => {
+    b.onclick = () => {
+      S.previewMode = b.dataset.previewMode;
+      $$("[data-preview-mode]", root).forEach((x) => x.classList.toggle("active", x.dataset.previewMode === S.previewMode));
+      refreshEditorPreview();
+    };
+  });
+  $$("[data-etab]", root).forEach((b) => {
+    b.onclick = () => {
+      S.editorTab = b.dataset.etab;
+      localStorage.setItem("msu2_editor_tab", S.editorTab);
+      $$("[data-etab]", root).forEach((x) => x.classList.toggle("active", x.dataset.etab === S.editorTab));
+      renderEditorSide();
+    };
+  });
   const layer = $("#widgetLayer");
   if (layer) layer.addEventListener("pointerdown", onWidgetPointerDown);
+  const stage = $("#canvasStage");
+  if (stage) {
+    stage.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("drag-over"); });
+    stage.addEventListener("dragleave", (e) => { if (!stage.contains(e.relatedTarget)) stage.classList.remove("drag-over"); });
+    stage.addEventListener("drop", (e) => {
+      e.preventDefault(); stage.classList.remove("drag-over");
+      const raw = e.dataTransfer ? e.dataTransfer.getData("text/plain") : "";
+      if (!raw || !raw.startsWith("msu2:")) return;
+      const type = raw.slice(5);
+      const wrap = $("#canvasWrap");
+      if (!wrap || !S.layout) return;
+      const rc = wrap.getBoundingClientRect();
+      const px = (e.clientX - rc.left) / S.zoom;
+      const py = (e.clientY - rc.top) / S.zoom;
+      addWidget(type, { x: px, y: py });
+    });
+  }
+}
+
+function setEditorZoom(z) {
+  S.zoomMode = "fixed";
+  S.zoom = z;
+  updateCanvasSize();
+  renderWidgetBoxes();
+  refreshEditorPreview();
+}
+
+function computeFitZoom() {
+  const stage = $("#canvasStage");
+  const lay = S.layout;
+  if (!stage || !lay) return 4;
+  const cs = getComputedStyle(stage);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) + 2;
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + 2;
+  const availW = Math.max(60, stage.clientWidth - padX);
+  const availH = Math.max(60, stage.clientHeight - padY);
+  const z = Math.min(availW / lay.width, availH / lay.height);
+  return clamp(Math.floor(z), 1, 6);
 }
 
 function updateCanvasSize() {
   const wrap = $("#canvasWrap");
   if (!wrap || !S.layout) return;
+  if (S.zoomMode === "fit") S.zoom = computeFitZoom();
   wrap.style.width = S.layout.width * S.zoom + "px";
   wrap.style.height = S.layout.height * S.zoom + "px";
+  const lbl = $("#edZoomLabel");
+  if (lbl) lbl.textContent = (S.zoomMode === "fit" ? "适应 · " : "") + S.zoom + "×";
+  $$("[data-zoom]").forEach((b) => b.classList.toggle("active", S.zoomMode !== "fit" && Number(b.dataset.zoom) === S.zoom));
+  const fitBtn = $("[data-zoom-fit]");
+  if (fitBtn) fitBtn.classList.toggle("active", S.zoomMode === "fit");
 }
 
 function renderEditorChrome() {
@@ -665,6 +855,8 @@ function renderEditorChrome() {
   if (root && S.layout) {
     const isPortrait = S.layout.width === 80 && S.layout.height === 160;
     $$("[data-orient]", root).forEach((b) => b.classList.toggle("active", (b.dataset.orient === "80x160") === isPortrait));
+    const cnt = $(".panel-tab[data-etab='layers'] .count", root);
+    if (cnt) cnt.textContent = String((S.layout.widgets || []).length);
   }
 }
 
@@ -674,16 +866,97 @@ function markDirty() {
   schedulePreview(140);
 }
 
+/* ---- left rail: component palette + layers ---- */
+function renderEditorSide() {
+  const body = $("#editorSideBody");
+  if (!body || !S.layout) return;
+  const root = $("#viewRoot");
+  $$("[data-etab]", root).forEach((x) => x.classList.toggle("active", x.dataset.etab === S.editorTab));
+  if (S.editorTab === "layers") {
+    const list = (S.layout.widgets || []).slice().reverse();
+    const sel = S.selectedWid;
+    if (!list.length) {
+      body.innerHTML = '<div class="layer-empty">还没有组件。<br>切到「组件库」添加，或从模板库开始。</div>';
+      return;
+    }
+    body.innerHTML = `<p class="panel-note">上层在最前。点选图层；眼睛切换显示 / 隐藏。</p>
+      <div class="layer-list" id="layerList">${list.map((w) => `
+        <div class="layer-item ${w.id === sel ? "selected" : ""} ${w.hidden ? "is-hidden" : ""}" data-layer-id="${esc(w.id)}">
+          ${widIcon(w.type)}
+          <span class="ly-name" title="${esc(widgetTag(w))} · ${w.x},${w.y} · ${w.w}×${w.h}">${esc(layerLabel(w))}</span>
+          <span class="ly-btns">
+            <button data-layer-act="toggle" title="${w.hidden ? "显示" : "隐藏"}">${w.hidden ? ICON_EYE_OFF : ICON_EYE}</button>
+            <button data-layer-act="up" title="上移一层">↑</button>
+            <button data-layer-act="down" title="下移一层">↓</button>
+          </span>
+        </div>`).join("")}</div>`;
+    const ll = $("#layerList", body);
+    if (ll) ll.onclick = (e) => {
+      const row = e.target.closest("[data-layer-id]");
+      if (!row) return;
+      const id = row.dataset.layerId;
+      const btn = e.target.closest("[data-layer-act]");
+      if (btn) { e.stopPropagation(); layerAction(id, btn.dataset.layerAct); return; }
+      if (S.selectedWid !== id) selectWid(id);
+    };
+    return;
+  }
+  body.innerHTML = `<p class="panel-note">组件是积木：点击或拖到画布上添加。整套成品的模板在顶部「模板库」。</p>
+    <div class="palette-grid">${PALETTE.map(([t, label]) => `<button class="palette-add" data-add="${t}" draggable="true" title="点击添加到画布，或拖拽到指定位置">${widIcon(t)}<span>${esc(label)}</span></button>`).join("")}</div>
+    <div class="panel-actions">
+      <button class="btn sm" data-open-templates>打开模板库…</button>
+      <button class="btn sm" data-save-template>把当前布局另存为模板</button>
+    </div>
+    <div class="panel-help">模板 = 组件排好的成品布局，用它新建会复制成独立布局；模板与布局互不影响。<br>快捷键：<kbd>Ctrl+Z</kbd> 撤销 · <kbd>Ctrl+D</kbd> 复制 · <kbd>Del</kbd> 删除</div>`;
+  $$("[data-add]", body).forEach((b) => {
+    b.onclick = () => addWidget(b.dataset.add);
+    b.ondragstart = (e) => {
+      e.dataTransfer.setData("text/plain", "msu2:" + b.dataset.add);
+      e.dataTransfer.effectAllowed = "copy";
+    };
+  });
+  $$("[data-open-templates]", body).forEach((b) => { b.onclick = () => openTemplateLibrary(); });
+  $$("[data-save-template]", body).forEach((b) => { b.onclick = () => openSaveTemplateModal(); });
+}
+
+function layerAction(id, act) {
+  if (!S.layout) return;
+  const list = S.layout.widgets || [];
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  const w = list[i];
+  if (act === "toggle") {
+    pushHistory();
+    w.hidden = !w.hidden;
+  } else if (act === "up") {
+    if (i >= list.length - 1) return;
+    pushHistory();
+    list.splice(i, 1); list.splice(i + 1, 0, w);
+  } else if (act === "down") {
+    if (i <= 0) return;
+    pushHistory();
+    list.splice(i, 1); list.splice(i - 1, 0, w);
+  } else {
+    return;
+  }
+  S.layoutDirty = true;
+  renderWidgetBoxes(); renderEditorSide(); renderProps(); renderEditorChrome();
+  schedulePreview(50);
+}
+
 function renderWidgetBoxes() {
   const layer = $("#widgetLayer");
   if (!layer || !S.layout) return;
   const z = S.zoom;
   layer.innerHTML = (S.layout.widgets || []).map((w) => {
     const sel = w.id === S.selectedWid;
-    return `<div class="wbox ${sel ? "selected" : ""}" data-id="${esc(w.id)}" `
+    return `<div class="wbox ${sel ? "selected" : ""} ${w.hidden ? "is-hidden" : ""}" data-id="${esc(w.id)}" `
       + `style="left:${w.x * z}px;top:${w.y * z}px;width:${w.w * z}px;height:${w.h * z}px">`
-      + `<span class="wtag">${esc(widgetTag(w))}</span><span class="wresize"></span></div>`;
+      + `<span class="wtag">${esc(widgetTag(w))}${w.hidden ? "（已隐藏）" : ""}</span>`
+      + `<span class="wresize-e"></span><span class="wresize-s"></span><span class="wresize"></span></div>`;
   }).join("");
+  const empty = $("#canvasEmpty");
+  if (empty) empty.classList.toggle("hidden", (S.layout.widgets || []).length > 0);
 }
 
 function selectedWidget() {
@@ -693,6 +966,7 @@ function selectedWidget() {
 function selectWid(id) {
   S.selectedWid = id;
   $$(".wbox").forEach((b) => b.classList.toggle("selected", b.dataset.id === id));
+  $$(".layer-item").forEach((b) => b.classList.toggle("selected", b.dataset.layerId === id));
   renderProps();
 }
 
@@ -721,21 +995,26 @@ function redo() {
 function afterLayoutSwap() {
   if (!S.layout.widgets.some((w) => w.id === S.selectedWid)) S.selectedWid = null;
   S.layoutDirty = true;
-  updateCanvasSize(); renderWidgetBoxes(); renderProps(); renderEditorChrome();
+  updateCanvasSize(); renderWidgetBoxes(); renderProps(); renderEditorChrome(); renderEditorSide();
   schedulePreview(30);
 }
 
-function addWidget(type) {
+function addWidget(type, dropPos) {
   if (!S.layout) return;
   const w = defaultWidget(type);
-  const n = S.layout.widgets.length;
-  w.x = clamp(8 + (n % 5) * 7, 0, S.layout.width - w.w);
-  w.y = clamp(8 + (n % 4) * 5, 0, S.layout.height - w.h);
+  if (dropPos) {
+    w.x = clamp(Math.round(dropPos.x - w.w / 2), 0, Math.max(0, S.layout.width - w.w));
+    w.y = clamp(Math.round(dropPos.y - w.h / 2), 0, Math.max(0, S.layout.height - w.h));
+  } else {
+    const n = S.layout.widgets.length;
+    w.x = clamp(8 + (n % 5) * 7, 0, Math.max(0, S.layout.width - w.w));
+    w.y = clamp(8 + (n % 4) * 5, 0, Math.max(0, S.layout.height - w.h));
+  }
   pushHistory();
   S.layout.widgets.push(w);
   S.selectedWid = w.id;
   S.layoutDirty = true;
-  renderWidgetBoxes(); renderProps(); renderEditorChrome();
+  renderWidgetBoxes(); renderProps(); renderEditorChrome(); renderEditorSide();
   schedulePreview(60);
 }
 
@@ -758,13 +1037,34 @@ function widgetAction(act) {
   } else if (act === "front") {
     pushHistory();
     S.layout.widgets = list.filter((x) => x.id !== w.id).concat([w]);
+    S.selectedWid = w.id;
   } else if (act === "back") {
     pushHistory();
     S.layout.widgets = [w].concat(list.filter((x) => x.id !== w.id));
+    S.selectedWid = w.id;
+  } else if (act === "toggle") {
+    pushHistory();
+    w.hidden = !w.hidden;
+  } else {
+    return;
   }
   S.layoutDirty = true;
-  renderWidgetBoxes(); renderProps(); renderEditorChrome();
+  renderWidgetBoxes(); renderProps(); renderEditorChrome(); renderEditorSide();
   schedulePreview(50);
+}
+
+function alignSelected(mode) {
+  const w = selectedWidget();
+  if (!w) return;
+  const W = S.layout.width, H = S.layout.height;
+  const nx = mode === "left" ? 0 : mode === "hcenter" ? Math.round((W - w.w) / 2) : mode === "right" ? W - w.w : w.x;
+  const ny = mode === "top" ? 0 : mode === "vcenter" ? Math.round((H - w.h) / 2) : mode === "bottom" ? H - w.h : w.y;
+  if (nx === w.x && ny === w.y) return;
+  pushHistory();
+  w.x = nx; w.y = ny;
+  S.layoutDirty = true;
+  renderWidgetBoxes(); renderProps(); renderEditorChrome();
+  schedulePreview(40);
 }
 
 function setOrientation(o) {
@@ -790,10 +1090,12 @@ async function editorAction(act) {
   if (act === "new") {
     const name = await modalPrompt("新建布局", "布局名称", "新布局");
     if (!name) return;
+    if (S.layoutDirty && !confirm("当前布局有未保存修改，新建会放弃这些修改，继续？")) return;
     const id = newLayoutId(name);
     try {
       const r = await api("/api/layouts/" + encodeURIComponent(id), { method: "PUT", json: { id, name, width: 160, height: 80, background: "#000000", widgets: [] } });
       S.layout = r.layout; S.layoutDirty = false; S.selectedWid = null; S.history = []; S.future = [];
+      S.zoomMode = "fit";
       localStorage.setItem("msu2_editor_layout", S.layout.id);
       await loadState();
       renderEditor(); schedulePreview(30);
@@ -805,13 +1107,14 @@ async function editorAction(act) {
       if (!name) return;
       const r = await api("/api/layouts/" + encodeURIComponent(S.layout.id) + "/duplicate", { method: "POST", json: { name } });
       S.layout = r.layout; S.layoutDirty = false; S.selectedWid = null; S.history = []; S.future = [];
+      S.zoomMode = "fit";
       localStorage.setItem("msu2_editor_layout", S.layout.id);
       await loadState();
       renderEditor(); schedulePreview(30);
-      toast("已复制布局");
+      toast("已复制布局：" + name);
     } catch (e) { toast(e.message, true); }
   } else if (act === "del") {
-    const ok = await modalConfirm("删除布局", `确定删除布局「${S.layout.name}」吗？正在被页面使用的布局不能删除。`, "删除", true);
+    const ok = await modalConfirm("移到回收站", `把布局「${S.layout.name}」移到回收站？之后可以在顶部「回收站」里一键恢复。`, "移到回收站", true);
     if (!ok) return;
     try {
       await api("/api/layouts/" + encodeURIComponent(S.layout.id), { method: "DELETE" });
@@ -819,28 +1122,9 @@ async function editorAction(act) {
       S.layout = null; S.selectedWid = null;
       await loadState();
       await openEditor();
-      toast("布局已删除");
+      toast("已移到回收站，可在「回收站」恢复");
     } catch (e) { toast(e.message, true); }
   }
-}
-
-async function applyTemplate(idx) {
-  const tpl = (S.templates || [])[idx];
-  if (!tpl) return;
-  const name = await modalPrompt("从模板新建布局", "新布局名称", tpl.name.replace(/^模板 · /, "") + " 副本");
-  if (!name) return;
-  const id = newLayoutId(name);
-  const lay = deep(tpl);
-  lay.id = id; lay.name = name;
-  (lay.widgets || []).forEach((w) => { w.id = "w" + Math.random().toString(36).slice(2, 7); });
-  try {
-    const r = await api("/api/layouts/" + encodeURIComponent(id), { method: "PUT", json: lay });
-    S.layout = r.layout; S.layoutDirty = false; S.selectedWid = null; S.history = []; S.future = [];
-    localStorage.setItem("msu2_editor_layout", S.layout.id);
-    await loadState();
-    renderEditor(); schedulePreview(30);
-    toast("已从模板创建：" + name);
-  } catch (e) { toast(e.message, true); }
 }
 
 async function saveLayout(silent = false) {
@@ -852,7 +1136,7 @@ async function saveLayout(silent = false) {
     S.layoutDirty = false;
     S.history = []; S.future = [];
     renderEditorChrome();
-    if (S.view === "editor") { renderWidgetBoxes(); }
+    if (S.view === "editor") { renderWidgetBoxes(); renderProps(); }
     schedulePreview(40);
     if (!silent) toast("布局已保存");
     loadState();
@@ -886,15 +1170,23 @@ function schedulePreview(delay = 120) {
 async function refreshEditorPreview() {
   if (S.view !== "editor" || !S.layout) return;
   try {
-    const r = await fetch(`/api/preview?scale=${S.zoom}`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ layout: S.layout }),
-    });
+    let r;
+    if (S.previewMode === "sim") {
+      const dev = currentDevice();
+      const body = { layout: S.layout, device_id: dev ? dev.id : "", orientation: "landscape" };
+      r = await fetch(`/api/simulated?scale=${S.zoom}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+    } else {
+      r = await fetch(`/api/preview?scale=${S.zoom}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ layout: S.layout }),
+      });
+    }
     if (!r.ok) return;
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);
     const img = $("#editorPreview");
     if (img) {
-      if (img.dataset.loaded !== "1") { img.dataset.loaded = "1"; img.style.opacity = "1"; }
       img.src = url;
       if (S.editorPreviewUrl) URL.revokeObjectURL(S.editorPreviewUrl);
       S.editorPreviewUrl = url;
@@ -902,7 +1194,7 @@ async function refreshEditorPreview() {
   } catch (e) { /* ignore */ }
 }
 
-/* ---- property panel ---- */
+/* ---- inspector / properties ---- */
 function hex6(c) {
   c = String(c || "#ffffff").trim();
   if (/^#[0-9a-fA-F]{6}$/.test(c)) return c;
@@ -937,6 +1229,7 @@ function fieldDefs(w) {
       { key: "font_size", label: "字号", kind: "number", min: 6, max: 60 },
       color("color", "颜色"),
       { key: "align", label: "对齐", kind: "select", options: [["left", "左"], ["center", "中"], ["right", "右"]] },
+      { key: "valign", label: "垂直对齐", kind: "select", options: [["middle", "中"], ["top", "上"], ["bottom", "下"]] },
       { key: "family", label: "字体", kind: "select", options: [["sans", "无衬线 (CJK)"], ["mono", "等宽"]] },
       { key: "bold", label: "粗体", kind: "bool" },
     ]; break;
@@ -945,6 +1238,8 @@ function fieldDefs(w) {
       { key: "font_size", label: "字号", kind: "number", min: 8, max: 80 },
       color("color", "颜色"),
       { key: "align", label: "对齐", kind: "select", options: [["left", "左"], ["center", "中"], ["right", "右"]] },
+      { key: "family", label: "字体", kind: "select", options: [["mono", "等宽"], ["sans", "无衬线"]] },
+      { key: "bold", label: "粗体", kind: "bool" },
     ]; break;
     case "process": rest = [
       { key: "sort", label: "排序", kind: "select", options: [["cpu", "按 CPU"], ["mem", "按内存"]] },
@@ -952,7 +1247,7 @@ function fieldDefs(w) {
       { key: "font_size", label: "字号", kind: "number", min: 6, max: 24 },
       { key: "header", label: "显示标题", kind: "bool" },
       { key: "header_text", label: "标题文字", kind: "text" },
-      color("accent_color", "高亮颜色"),
+      color("accent_color", "高亮颜色"), color("color", "文字颜色"),
     ]; break;
     case "sparkline": rest = [
       { key: "metric", label: "指标", kind: "select", options: METRIC_OPTIONS },
@@ -966,6 +1261,7 @@ function fieldDefs(w) {
     case "gauge": rest = [
       { key: "metric", label: "指标", kind: "select", options: METRIC_OPTIONS },
       { key: "label", label: "标签", kind: "text" }, color("color", "颜色"),
+      { key: "font_size", label: "字号（0=自动）", kind: "number", min: 6, max: 40 },
     ]; break;
     case "list": rest = [
       { key: "source", label: "数据源", kind: "select", options: [["disks", "磁盘"], ["sensors", "传感器"]] },
@@ -981,7 +1277,7 @@ function fieldDefs(w) {
       { key: "speed", label: "速度 px/s", kind: "number", min: 5, max: 200 },
     ]; break;
     case "qr": rest = [
-      { key: "text", label: "内容模板", kind: "text" }, color("color", "前景色"),
+      { key: "text", label: "内容模板", kind: "text" }, color("color", "前景色"), color("bgcolor", "背景色"),
     ]; break;
     case "image": rest = [
       { key: "media_id", label: "媒体", kind: "select",
@@ -991,6 +1287,7 @@ function fieldDefs(w) {
     case "rect": rest = [color("color", "颜色"), { key: "radius", label: "圆角", kind: "number", min: 0, max: 30 }]; break;
     default: rest = [];
   }
+  rest.push({ key: "hidden", label: "隐藏组件（不渲染，仍保留在布局中）", kind: "bool" });
   return { pos, rest };
 }
 
@@ -1007,7 +1304,8 @@ function fieldHtml(w, f) {
   }
   if (f.kind === "color") {
     const c = hex6(val || "#ffffff");
-    return `<div class="field"><span>${esc(f.label)}</span><div class="color-field"><input type="color" data-color="${f.key}" value="${c}"><input type="text" data-prop="${f.key}" value="${esc(val || c)}"></div></div>`;
+    return `<div class="field"><span>${esc(f.label)}</span><div class="color-field"><input type="color" data-color="${f.key}" value="${c}"><input type="text" data-prop="${f.key}" value="${esc(val || c)}"></div>`
+      + `<div class="swatches">${COLOR_PRESETS.map((cc) => `<button type="button" class="swatch" title="${cc}" data-swatch-for="${f.key}" data-color-val="${cc}" style="background:${cc}"></button>`).join("")}</div></div>`;
   }
   if (f.kind === "bool") {
     return `<label class="toggle-row"><span>${esc(f.label)}</span><input type="checkbox" data-prop="${f.key}" ${val ? "checked" : ""}></label>`;
@@ -1015,21 +1313,96 @@ function fieldHtml(w, f) {
   return `<div class="field"><span>${esc(f.label)}</span><input type="text" data-prop="${f.key}" value="${esc(val ?? "")}"></div>`;
 }
 
+function groupFieldsHtml(w, fields) {
+  const wide = fields.filter((f) => f.kind === "textarea");
+  const narrow = fields.filter((f) => f.kind !== "textarea");
+  return wide.map((f) => fieldHtml(w, f)).join("")
+    + (narrow.length > 1 ? `<div class="field-grid">${narrow.map((f) => fieldHtml(w, f)).join("")}</div>`
+      : narrow.map((f) => fieldHtml(w, f)).join(""));
+}
+
+const STYLE_KEYS = new Set(["color", "label_color", "bgcolor", "font_size", "align", "valign",
+  "family", "bold", "fill", "radius", "muted_color", "accent_color", "track_color", "fill_color"]);
+
 function renderProps() {
-  const el = $("#propsBody");
-  if (!el) return;
   const w = selectedWidget();
+  const head = $("#inspectorHead");
+  const el = $("#propsBody");
+  if (!head || !el || !S.layout) return;
   if (!w) {
-    el.innerHTML = '<div class="empty">在画布上选择一个组件，或从左侧组件库添加。<br><br>提示：拖拽移动，右下角小方块缩放；方向键微调；Delete 删除。</div>';
+    head.innerHTML = `<span class="insp-ico">${ICON_LAYOUT}</span>
+      <div style="min-width:0"><div class="insp-title">布局属性</div><div class="insp-sub">${S.layout.width}×${S.layout.height} · ${(S.layout.widgets || []).length} 个组件</div></div>`;
+    const bg = hex6(S.layout.background || "#000000");
+    const tplName = S.layout.template_name || S.layout.template_id;
+    el.innerHTML = `
+      <div class="field"><span>布局名称</span><input type="text" id="layPropName" value="${esc(S.layout.name || "")}"></div>
+      <div class="field"><span>画布背景色</span>
+        <div class="color-field"><input type="color" id="layBgColor" value="${bg}"><input type="text" id="layBgHex" value="${esc(S.layout.background || bg)}"></div>
+        <div class="swatches">${["#000000", "#0b1220", "#111827", "#1e293b", "#0f172a", "#ffffff"].map((cc) => `<button type="button" class="swatch" data-bg-swatch="${cc}" style="background:${cc}"></button>`).join("")}</div>
+      </div>
+      <div class="layout-facts">
+        <span class="badge accent">${S.layout.width}×${S.layout.height}</span>
+        <span class="badge">${(S.layout.widgets || []).length} 个组件</span>
+        ${tplName ? `<span class="badge" title="创建来源（仅记录，不随模板变化）">来自模板：${esc(tplName)}</span>` : ""}
+      </div>
+      <div class="prop-sec"><div class="prop-title">布局操作</div>
+        <div class="btn-row">
+          <button class="btn sm" data-open-templates>从模板新建</button>
+          <button class="btn sm" data-save-template>另存为模板</button>
+          <button class="btn sm" data-open-trash>回收站</button>
+        </div>
+        <p class="insp-note">在画布上点选一个组件可编辑它的属性；点空白处回到布局属性。</p>
+      </div>
+      <div class="prop-sec"><div class="prop-title">快捷操作</div>
+        <ul class="kbd-list">
+          <li><span>拖拽移动 / 拖边角缩放</span><kbd>鼠标</kbd></li>
+          <li><span>贴齐画布与组件（显示参考线）</span><kbd>拖动</kbd></li>
+          <li><span>方向键微调，Shift 每次 5 px</span><kbd>↑↓←→</kbd></li>
+          <li><span>复制 / 删除组件</span><span><kbd>Ctrl+D</kbd> <kbd>Del</kbd></span></li>
+          <li><span>撤销 / 重做</span><span><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd></span></li>
+          <li><span>保存布局</span><kbd>Ctrl+S</kbd></li>
+        </ul>
+      </div>`;
+    const nameInp = $("#layPropName", el);
+    if (nameInp) nameInp.oninput = () => { S.layout.name = nameInp.value; const top = $("#edName"); if (top && document.activeElement !== top) top.value = nameInp.value; markDirty(); };
+    const bgColor = $("#layBgColor", el), bgHex = $("#layBgHex", el);
+    const setBg = (val) => { S.layout.background = val; if (bgColor) bgColor.value = hex6(val); if (bgHex && document.activeElement !== bgHex) bgHex.value = val; markDirty(); };
+    if (bgColor) bgColor.oninput = () => setBg(bgColor.value);
+    if (bgHex) bgHex.oninput = () => { if (/^#[0-9a-fA-F]{6}$/.test(bgHex.value) || /^#[0-9a-fA-F]{3}$/.test(bgHex.value)) setBg(bgHex.value); };
+    el.querySelectorAll("[data-bg-swatch]").forEach((b) => { b.onclick = () => setBg(b.dataset.bgSwatch); });
+    $$("[data-open-templates]", el).forEach((b) => { b.onclick = () => openTemplateLibrary(); });
+    $$("[data-save-template]", el).forEach((b) => { b.onclick = () => openSaveTemplateModal(); });
+    $$("[data-open-trash]", el).forEach((b) => { b.onclick = () => openTrash(); });
     return;
   }
   const defs = fieldDefs(w);
-  el.innerHTML = `<div class="p-type"><strong>${esc(WIDGET_NAMES[w.type] || w.type)}</strong><span class="badge">${esc(w.id)}</span></div>`
-    + `<div class="field-grid">${defs.pos.map((f) => fieldHtml(w, f)).join("")}</div>`
-    + `<div class="prop-sec">${defs.rest.map((f) => fieldHtml(w, f)).join("")}</div>`
-    + `<div class="prop-sec"><div class="btn-row">`
-    + `<button class="btn sm" data-wact="dup">复制</button><button class="btn sm" data-wact="front">置顶</button>`
-    + `<button class="btn sm" data-wact="back">置底</button><button class="btn sm danger" data-wact="del">删除</button></div></div>`;
+  head.innerHTML = `<span class="insp-ico">${widIcon(w.type)}</span>
+    <div style="min-width:0"><div class="insp-title">${esc(WIDGET_NAMES[w.type] || w.type)}</div><div class="insp-sub">${esc(w.id)}</div></div>
+    <span class="spacer"></span>
+    <div class="head-actions">
+      <button class="icon-btn sm" data-wact="dup" title="复制组件 (Ctrl+D)">${ICON_COPY}</button>
+      <button class="icon-btn sm" data-wact="toggle" title="${w.hidden ? "显示组件" : "隐藏组件"}">${w.hidden ? ICON_EYE_OFF : ICON_EYE}</button>
+      <button class="icon-btn sm danger" data-wact="del" title="删除组件 (Delete)">${ICON_TRASH}</button>
+    </div>`;
+  const contentFields = defs.rest.filter((f) => !STYLE_KEYS.has(f.key) && f.key !== "hidden");
+  const styleFields = defs.rest.filter((f) => STYLE_KEYS.has(f.key));
+  el.innerHTML = `
+    <div class="pos-grid">${defs.pos.map((f) => fieldHtml(w, f)).join("")}</div>
+    <div class="align-row">
+      <button data-align="left" title="贴左边">⇤</button><button data-align="hcenter" title="水平居中">↔</button><button data-align="right" title="贴右边">⇥</button>
+      <button data-align="top" title="贴顶部">⤒</button><button data-align="vcenter" title="垂直居中">↕</button><button data-align="bottom" title="贴底部">⤓</button>
+    </div>
+    ${contentFields.length ? `<div class="prop-sec"><div class="prop-title">内容</div>${groupFieldsHtml(w, contentFields)}${w.type === "text" ? '<p class="insp-note">可用变量：<code>{hostname}</code> <code>{ip}</code> <code>{time}</code> <code>{date}</code> <code>{weekday}</code> <code>{lunar}</code> <code>{cpu_s}</code> <code>{mem_s}</code> <code>{swap_s}</code> <code>{disk_s}</code> <code>{temp_c}</code> <code>{net_down_h}</code> <code>{net_up_h}</code> <code>{uptime_h}</code> <code>{weather_temp}</code>，也可写格式如 <code>{load1:.2f}</code></p>' : ""}</div>` : ""}
+    ${styleFields.length ? `<div class="prop-sec"><div class="prop-title">样式</div>${groupFieldsHtml(w, styleFields)}</div>` : ""}
+    <div class="prop-sec">
+      <label class="toggle-row"><span>隐藏组件（不渲染，仍保留在布局中）</span><input type="checkbox" data-prop="hidden" ${w.hidden ? "checked" : ""}></label>
+      <div class="btn-row" style="margin-top:8px">
+        <button class="btn sm" data-wact="front">置顶</button><button class="btn sm" data-wact="back">置底</button>
+        <span class="spacer"></span>
+        <span class="badge">${w.w}×${w.h}</span>
+      </div>
+    </div>`;
+  el.querySelectorAll("[data-align]").forEach((b) => { b.onclick = () => alignSelected(b.dataset.align); });
   el.querySelectorAll("[data-prop]").forEach((inp) => {
     const key = inp.dataset.prop;
     inp.addEventListener("focusin", () => { S.editSnap = JSON.stringify(S.layout); });
@@ -1040,7 +1413,11 @@ function renderProps() {
       else if (inp.type === "number" || inp.type === "range") v = Number(inp.value);
       else v = inp.value;
       if (inp.type === "number" && Number.isNaN(v)) return;
-      applyWidgetProp(w, key, v, inp);
+      if (key === "color" || key === "label_color" || key === "accent_color" || key === "bgcolor") {
+        const pick = el.querySelector(`[data-color="${key}"]`);
+        if (pick && inp.type === "text" && /^#[0-9a-fA-F]{6}$/.test(v)) pick.value = v;
+      }
+      applyWidgetProp(w, key, v);
     });
   });
   el.querySelectorAll("[data-color]").forEach((inp) => {
@@ -1049,8 +1426,18 @@ function renderProps() {
     inp.addEventListener("input", () => {
       const txt = el.querySelector(`[data-prop="${key}"]`);
       if (txt) txt.value = inp.value;
-      applyWidgetProp(w, key, inp.value, inp);
+      applyWidgetProp(w, key, inp.value);
     });
+  });
+  el.querySelectorAll("[data-swatch-for]").forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.swatchFor, val = btn.dataset.colorVal;
+      const txt = el.querySelector(`[data-prop="${key}"]`);
+      const pick = el.querySelector(`[data-color="${key}"]`);
+      if (txt) txt.value = val;
+      if (pick) pick.value = hex6(val);
+      applyWidgetProp(w, key, val);
+    };
   });
   el.querySelectorAll("[data-wact]").forEach((b) => { b.onclick = () => widgetAction(b.dataset.wact); });
 }
@@ -1081,59 +1468,132 @@ function applyWidgetProp(w, key, val) {
     box.style.left = w.x * z + "px"; box.style.top = w.y * z + "px";
     box.style.width = w.w * z + "px"; box.style.height = w.h * z + "px";
     const tag = box.querySelector(".wtag");
-    if (tag) tag.textContent = widgetTag(w);
+    if (tag) tag.textContent = widgetTag(w) + (w.hidden ? "（已隐藏）" : "");
+    if (key === "hidden") { box.classList.toggle("is-hidden", !!w.hidden); renderEditorSide(); }
   }
   renderEditorChrome();
+  const layerName = document.querySelector(`.layer-item[data-layer-id="${CSS.escape(w.id)}"] .ly-name`);
+  if (layerName) layerName.textContent = widgetTag(w);
+  const layerMeta = document.querySelector(`.layer-item[data-layer-id="${CSS.escape(w.id)}"] .ly-meta`);
+  if (layerMeta && ["x", "y"].includes(key)) layerMeta.textContent = `${w.x},${w.y}`;
   schedulePreview(110);
 }
 
+function syncPosInputs(w) {
+  ["x", "y", "w", "h"].forEach((k) => {
+    const inp = document.querySelector(`#propsBody [data-prop="${k}"]`);
+    if (inp && document.activeElement !== inp) inp.value = w[k];
+  });
+  const layerMeta = document.querySelector(`.layer-item[data-layer-id="${CSS.escape(w.id)}"] .ly-meta`);
+  if (layerMeta) layerMeta.textContent = `${w.x},${w.y}`;
+}
+
 function onWidgetPointerDown(e) {
+  if (!S.layout) return;
   const box = e.target.closest(".wbox");
-  if (!box) { selectWid(null); return; }
+  if (!box) {
+    if (e.target && (e.target.id === "widgetLayer" || e.target.id === "editorPreview" || e.target.id === "canvasWrap")) selectWid(null);
+    return;
+  }
   if (e.button !== undefined && e.button !== 0) return;
   const id = box.dataset.id;
   const w = S.layout.widgets.find((x) => x.id === id);
   if (!w) return;
   if (S.selectedWid !== id) selectWid(id);
-  const resize = !!e.target.closest(".wresize");
+  const handle = e.target.closest(".wresize, .wresize-e, .wresize-s");
+  const mode = handle
+    ? (handle.classList.contains("wresize") ? "both" : handle.classList.contains("wresize-e") ? "e" : "s")
+    : "move";
   const startX = e.clientX, startY = e.clientY;
   const o = { x: w.x, y: w.y, w: w.w, h: w.h };
-  S.history.push(JSON.stringify(S.layout));
-  if (S.history.length > 80) S.history.shift();
-  S.future = [];
-  S.editSnap = null;
+  const before = JSON.stringify(S.layout);
   let moved = false;
-  const fit = () => {
-    w.x = clamp(w.x, 0, S.layout.width - w.w);
-    w.y = clamp(w.y, 0, S.layout.height - w.h);
-    w.w = clamp(w.w, 4, S.layout.width - w.x);
-    w.h = clamp(w.h, 4, S.layout.height - w.y);
-  };
+  const guides = () => $("#guideLayer");
   const move = (ev) => {
     const dx = Math.round((ev.clientX - startX) / S.zoom);
     const dy = Math.round((ev.clientY - startY) / S.zoom);
     if (!dx && !dy && !moved) return;
     moved = true;
-    if (resize) { w.w = o.w + dx; w.h = o.h + dy; }
-    else { w.x = o.x + dx; w.y = o.y + dy; }
-    if (S.snap > 1) {
-      if (resize) { w.w = Math.round(w.w / S.snap) * S.snap; w.h = Math.round(w.h / S.snap) * S.snap; }
-      else { w.x = Math.round(w.x / S.snap) * S.snap; w.y = Math.round(w.y / S.snap) * S.snap; }
+    let nx = o.x, ny = o.y, nw = o.w, nh = o.h;
+    if (mode === "move") { nx = o.x + dx; ny = o.y + dy; }
+    else if (mode === "both") { nw = o.w + dx; nh = o.h + dy; }
+    else if (mode === "e") { nw = o.w + dx; }
+    else { nh = o.h + dy; }
+    if (mode === "move") {
+      nx = clamp(nx, 0, S.layout.width - nw);
+      ny = clamp(ny, 0, S.layout.height - nh);
+    } else {
+      nw = clamp(nw, 4, S.layout.width - nx);
+      nh = clamp(nh, 4, S.layout.height - ny);
     }
-    fit();
+    const TH = 1.5;
+    const others = S.layout.widgets.filter((x) => x.id !== w.id && !x.hidden);
+    const targetsX = [0, S.layout.width / 2, S.layout.width];
+    const targetsY = [0, S.layout.height / 2, S.layout.height];
+    others.forEach((o2) => {
+      targetsX.push(o2.x, o2.x + o2.w / 2, o2.x + o2.w);
+      targetsY.push(o2.y, o2.y + o2.h / 2, o2.y + o2.h);
+    });
+    const nearest = (positions, targets) => {
+      let best = null;
+      for (const pos of positions) {
+        for (const t of targets) {
+          const d = t - pos;
+          if (Math.abs(d) <= TH && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, t };
+        }
+      }
+      return best;
+    };
+    let gx = null, gy = null;
+    if (mode === "move") {
+      const bx = nearest([nx, nx + nw / 2, nx + nw], targetsX);
+      if (bx) { nx += bx.d; gx = bx.t; }
+      else if (S.snap > 1) nx = Math.round(nx / S.snap) * S.snap;
+      const by = nearest([ny, ny + nh / 2, ny + nh], targetsY);
+      if (by) { ny += by.d; gy = by.t; }
+      else if (S.snap > 1) ny = Math.round(ny / S.snap) * S.snap;
+      nx = clamp(nx, 0, S.layout.width - nw);
+      ny = clamp(ny, 0, S.layout.height - nh);
+    } else {
+      if (mode !== "s") {
+        const bx = nearest([nx + nw], targetsX);
+        if (bx) { nw += bx.d; gx = bx.t; }
+        else if (S.snap > 1) nw = Math.round(nw / S.snap) * S.snap;
+      }
+      if (mode !== "e") {
+        const by = nearest([ny + nh], targetsY);
+        if (by) { nh += by.d; gy = by.t; }
+        else if (S.snap > 1) nh = Math.round(nh / S.snap) * S.snap;
+      }
+      nw = clamp(nw, 4, S.layout.width - nx);
+      nh = clamp(nh, 4, S.layout.height - ny);
+    }
+    w.x = nx; w.y = ny; w.w = nw; w.h = nh;
     box.style.left = w.x * S.zoom + "px"; box.style.top = w.y * S.zoom + "px";
     box.style.width = w.w * S.zoom + "px"; box.style.height = w.h * S.zoom + "px";
+    const gl = guides();
+    if (gl) {
+      gl.innerHTML = (gx != null ? `<div class="guide v" style="left:${gx * S.zoom}px"></div>` : "")
+        + (gy != null ? `<div class="guide h" style="top:${gy * S.zoom}px"></div>` : "");
+    }
     S.layoutDirty = true;
     renderEditorChrome();
-    schedulePreview(80);
+    syncPosInputs(w);
+    schedulePreview(90);
   };
   const up = () => {
     try { box.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     box.removeEventListener("pointermove", move);
     box.removeEventListener("pointerup", up);
     box.removeEventListener("pointercancel", up);
-    if (moved) { renderProps(); schedulePreview(10); }
-    else S.history.pop();
+    const gl = guides();
+    if (gl) gl.innerHTML = "";
+    if (moved) {
+      S.history.push(before);
+      if (S.history.length > 80) S.history.shift();
+      S.future = [];
+      renderProps(); renderEditorSide(); schedulePreview(10);
+    }
     renderEditorChrome();
   };
   try { box.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
@@ -1144,7 +1604,303 @@ function onWidgetPointerDown(e) {
 }
 
 /* ======================================================================
- * 6. media library view
+ * 7. template library & trash
+ * ==================================================================== */
+async function ensureTemplates(force = false) {
+  if (!S.templates || force) {
+    try {
+      const r = await api("/api/templates");
+      S.templates = r.templates || [];
+      S.templateCategories = r.categories || [];
+    } catch (e) {
+      if (!S.templates) { S.templates = []; S.templateCategories = []; }
+    }
+  }
+  return S.templates;
+}
+
+function closeBigModal() {
+  const m = $("#bigModal");
+  if (!m) return;
+  m.classList.add("hidden");
+  m.innerHTML = "";
+  m.onclick = null;
+}
+
+function templateFilterCats() {
+  const cats = ["全部"].concat(S.templateCategories || []);
+  if ((S.templates || []).some((t) => !t.builtin)) cats.push("自定义");
+  return cats;
+}
+
+async function openTemplateLibrary() {
+  await ensureTemplates(true);
+  if (!templateFilterCats().includes(S.tplFilter)) S.tplFilter = "全部";
+  renderTemplateLibrary();
+  $("#bigModal").classList.remove("hidden");
+}
+
+function renderTemplateLibrary() {
+  const m = $("#bigModal");
+  const cats = templateFilterCats();
+  m.innerHTML = `<div class="big-modal" role="dialog" aria-label="模板库">
+    <div class="tpl-head">
+      <div class="tpl-head-top">
+        <div>
+          <h2 class="tpl-title">模板库</h2>
+          <p class="tpl-sub">模板是组件预排好的成品布局。用它新建会复制为独立布局并记录来源，之后改布局不会影响模板；也可以把当前布局另存为可复用的自定义模板。</p>
+        </div>
+        <button class="icon-btn" data-close-big title="关闭" aria-label="关闭">✕</button>
+      </div>
+      <div class="tpl-toolbar">
+        <div class="tpl-cats" id="tplCats">${cats.map((c) => `<button class="chip ${S.tplFilter === c ? "active" : ""}" data-tplcat="${esc(c)}">${esc(c)}</button>`).join("")}</div>
+        <input type="search" id="tplSearch" class="tpl-search" placeholder="搜索模板名称 / 描述…" value="${esc(S.tplQuery)}">
+        <button class="btn primary sm" data-save-template>＋ 当前布局另存为模板</button>
+      </div>
+    </div>
+    <div class="tpl-body"><div class="tpl-grid" id="tplGrid"></div></div>
+  </div>`;
+  m.onclick = (e) => { if (e.target === m) closeBigModal(); };
+  const closeBtn = m.querySelector("[data-close-big]");
+  if (closeBtn) closeBtn.onclick = closeBigModal;
+  const catBox = m.querySelector("#tplCats");
+  if (catBox) catBox.onclick = (e) => {
+    const b = e.target.closest("[data-tplcat]");
+    if (!b) return;
+    S.tplFilter = b.dataset.tplcat;
+    $$("#tplCats .chip", m).forEach((x) => x.classList.toggle("active", x.dataset.tplcat === S.tplFilter));
+    renderTemplateGrid();
+  };
+  const search = m.querySelector("#tplSearch");
+  if (search) search.oninput = () => { S.tplQuery = search.value; renderTemplateGrid(); };
+  const saveBtn = m.querySelector("[data-save-template]");
+  if (saveBtn) saveBtn.onclick = () => openSaveTemplateModal();
+  renderTemplateGrid();
+}
+
+function renderTemplateGrid() {
+  const grid = $("#tplGrid");
+  if (!grid) return;
+  const q = (S.tplQuery || "").trim().toLowerCase();
+  const list = (S.templates || []).filter((t) => {
+    if (S.tplFilter === "自定义") { if (t.builtin) return false; }
+    else if (S.tplFilter && S.tplFilter !== "全部" && t.category !== S.tplFilter) return false;
+    if (q && !(`${t.name || ""} ${t.description || ""} ${t.category || ""}`.toLowerCase().includes(q))) return false;
+    return true;
+  });
+  if (!list.length) {
+    grid.innerHTML = '<div class="tpl-empty">没有匹配的模板。<br>换个关键词，或把当前布局另存为模板。</div>';
+    return;
+  }
+  grid.innerHTML = list.map((t) => {
+    const nm = t.name || t.id;
+    const count = t.widget_count ?? ((t.widgets || []).length);
+    return `<div class="tpl-card" data-tpl-card="${esc(t.id)}">
+      <div class="tpl-thumb-wrap">
+        <img class="tpl-thumb" loading="lazy" alt="${esc(nm)}" src="/api/templates/${encodeURIComponent(t.id)}/preview.png?scale=2">
+        <span class="tpl-dim-badge">${t.width}×${t.height}</span>
+      </div>
+      <div class="tpl-body-inner">
+        <div class="tpl-name-row">
+          <span class="tpl-name" title="${esc(nm)}">${esc(nm)}</span>
+          <span class="badge ${t.builtin ? "" : "accent"}">${esc(t.builtin ? (t.category || "内置") : "自定义")}</span>
+        </div>
+        <div class="tpl-desc">${esc(t.description || "自定义模板")}</div>
+        <div class="tpl-meta">
+          <span>${count} 个组件</span>${t.category && !t.builtin ? `<span>· ${esc(t.category)}</span>` : ""}
+          ${t.usage ? `<span>· 已用于 ${t.usage} 个布局</span>` : ""}
+        </div>
+        <div class="tpl-card-actions">
+          <button class="btn sm primary" data-tpl-use="${esc(t.id)}">用此模板新建</button>
+          ${t.builtin ? "" : `<button class="btn sm danger" data-tpl-del="${esc(t.id)}" title="删除自定义模板">删除</button>`}
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+  grid.onclick = (e) => {
+    const use = e.target.closest("[data-tpl-use]");
+    if (use) { useTemplate(use.dataset.tplUse); return; }
+    const del = e.target.closest("[data-tpl-del]");
+    if (del) { deleteCustomTemplate(del.dataset.tplDel); }
+  };
+}
+
+async function useTemplate(tid) {
+  const tpl = (S.templates || []).find((t) => t.id === tid);
+  if (!tpl) return;
+  if (S.layoutDirty && !confirm("当前布局有未保存修改，用模板新建会放弃这些修改，继续？")) return;
+  const name = await modalPrompt("用模板新建布局", `模板「${tpl.name}」会复制成一个新的独立布局，之后修改布局不会影响模板。`, (tpl.name || "模板") + " 副本");
+  if (!name) return;
+  const id = newLayoutId(name);
+  const lay = deep({
+    width: tpl.width, height: tpl.height,
+    background: tpl.background || "#000000", widgets: tpl.widgets || [],
+  });
+  lay.id = id; lay.name = name;
+  lay.template_id = tpl.id;
+  lay.template_name = tpl.name;
+  (lay.widgets || []).forEach((w) => { w.id = "w" + Math.random().toString(36).slice(2, 7); });
+  try {
+    const r = await api("/api/layouts/" + encodeURIComponent(id), { method: "PUT", json: lay });
+    S.layout = r.layout; S.layoutDirty = false; S.selectedWid = null; S.history = []; S.future = [];
+    S.zoomMode = "fit";
+    localStorage.setItem("msu2_editor_layout", S.layout.id);
+    await loadState();
+    closeBigModal();
+    if (S.view === "editor") { renderEditor(); schedulePreview(30); }
+    toast("已从模板创建：" + name);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteCustomTemplate(tid) {
+  const tpl = (S.templates || []).find((t) => t.id === tid);
+  const ok = await modalConfirm("删除自定义模板", `删除模板「${tpl ? tpl.name : tid}」？已用它创建的布局不受影响。`, "删除", true);
+  if (!ok) return;
+  try {
+    await api("/api/templates/" + encodeURIComponent(tid), { method: "DELETE" });
+    S.templates = (S.templates || []).filter((t) => t.id !== tid);
+    renderTemplateLibrary();
+    toast("模板已删除");
+  } catch (e) { toast(e.message, true); }
+}
+
+function openSaveTemplateModal() {
+  if (!S.layout) return;
+  const m = $("#modal");
+  const cats = (S.templateCategories || ["监控", "时钟", "信息", "展示", "极简"]).concat(["自定义"]);
+  const curCat = cats.includes(S.layout.category) ? S.layout.category : "自定义";
+  const n = (S.layout.widgets || []).length;
+  m.innerHTML = `<div class="modal-card"><h3>把当前布局另存为模板</h3>
+    <p>会把当前布局的 ${n} 个组件（${S.layout.width}×${S.layout.height}）保存为可复用的自定义模板，不影响现有布局。</p>
+    <div class="modal-form">
+      <div class="field"><span>模板名称</span><input type="text" id="tplSaveName" value="${esc((S.layout.name || "布局") + " 模板")}"></div>
+      <div class="field-grid">
+        <div class="field"><span>分类</span><select id="tplSaveCat">${cats.map((c) => `<option ${c === curCat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
+        <div class="field"><span>说明</span><input type="text" id="tplSaveDesc" placeholder="一句话说明这个模板"></div>
+      </div>
+    </div>
+    <div class="btn-row"><button class="btn" data-m="cancel">取消</button><button class="btn primary" data-m="ok">保存为模板</button></div></div>`;
+  m.classList.remove("hidden");
+  const nameInp = $("#tplSaveName");
+  nameInp.focus(); nameInp.select();
+  const close = () => { m.classList.add("hidden"); m.onclick = null; nameInp.onkeydown = null; };
+  m.onclick = async (e) => {
+    const b = e.target.closest("[data-m]");
+    if (!b && e.target !== m) return;
+    if (b && b.dataset.m === "ok") {
+      const name = nameInp.value.trim();
+      if (!name) { toast("请填写模板名称", true); return; }
+      const body = {
+        name, category: $("#tplSaveCat").value, description: $("#tplSaveDesc").value.trim(),
+        layout: deep(S.layout), source_layout_id: S.layout.id,
+      };
+      close();
+      try {
+        const r = await api("/api/templates", { method: "POST", json: body });
+        await ensureTemplates(true);
+        toast("已保存为模板：" + r.template.name);
+        if (!$("#bigModal").classList.contains("hidden") && $("#tplGrid")) renderTemplateLibrary();
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    close();
+  };
+  nameInp.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); const ok = m.querySelector('[data-m="ok"]'); if (ok) ok.click(); }
+    if (e.key === "Escape") close();
+  };
+}
+
+async function refreshTrashBadge() {
+  try {
+    const r = await api("/api/trash");
+    S.trashCount = (r.items || []).length;
+  } catch (e) { return; }
+  const el = $("#trashCount");
+  if (el) {
+    el.textContent = String(S.trashCount);
+    el.classList.toggle("hidden", !S.trashCount);
+  }
+}
+
+async function openTrash() {
+  let items = [];
+  try {
+    const r = await api("/api/trash");
+    items = r.items || [];
+    S.trashCount = items.length;
+  } catch (e) { toast(e.message, true); return; }
+  const m = $("#bigModal");
+  m.innerHTML = `<div class="big-modal narrow" role="dialog" aria-label="回收站">
+    <div class="tpl-head">
+      <div class="tpl-head-top">
+        <div>
+          <h2 class="tpl-title">回收站</h2>
+          <p class="tpl-sub">删除的布局会先移到这里；「恢复」后回到布局列表，彻底删除后无法找回。被页面使用的布局需要先解除页面引用才能删除。</p>
+        </div>
+        <button class="icon-btn" data-close-big title="关闭" aria-label="关闭">✕</button>
+      </div>
+      <div class="trash-toolbar"><span class="badge">${items.length} 个已删除布局</span><span class="spacer"></span>${items.length ? '<button class="btn sm danger" data-trash-empty>清空回收站</button>' : ""}</div>
+    </div>
+    <div class="tpl-body">${items.length ? `<div class="trash-list">${items.map((it) => `
+      <div class="trash-item" data-trash-id="${esc(it.trash_id)}">
+        <div style="min-width:0">
+          <div class="ti-name">${esc(it.name)}</div>
+          <div class="ti-meta">${it.width}×${it.height} · ${it.widget_count} 个组件 · 删除于 ${esc(fmtTimeAgo(it.deleted_at))}</div>
+        </div>
+        <div class="ti-actions">
+          <button class="btn sm primary" data-trash-restore="${esc(it.trash_id)}">恢复</button>
+          <button class="btn sm danger" data-trash-purge="${esc(it.trash_id)}">彻底删除</button>
+        </div>
+      </div>`).join("")}</div>` : '<div class="trash-empty">回收站是空的。<br>删除布局后会出现在这里，可以一键恢复。</div>'}</div>
+  </div>`;
+  m.classList.remove("hidden");
+  m.onclick = async (e) => {
+    if (e.target === m) return closeBigModal();
+    if (e.target.closest("[data-close-big]")) return closeBigModal();
+    const rs = e.target.closest("[data-trash-restore]");
+    if (rs) {
+      if (S.layoutDirty && !confirm("当前布局有未保存修改，恢复会切换布局并放弃修改，继续？")) return;
+      try {
+        const r = await api(`/api/trash/${encodeURIComponent(rs.dataset.trashRestore)}/restore`, { method: "POST" });
+        closeBigModal();
+        S.layout = null; S.selectedWid = null; S.history = []; S.future = []; S.layoutDirty = false;
+        await loadState();
+        await openEditor(r.layout.id);
+        toast("已恢复布局：" + r.layout.name);
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    const pg = e.target.closest("[data-trash-purge]");
+    if (pg) {
+      const ok = await modalConfirm("彻底删除", "彻底删除后无法恢复，确定吗？", "彻底删除", true);
+      if (!ok) return;
+      try {
+        await api(`/api/trash/${encodeURIComponent(pg.dataset.trashPurge)}`, { method: "DELETE" });
+        toast("已彻底删除");
+        await openTrash();
+        const el = $("#trashCount");
+        if (el) { el.textContent = String(S.trashCount); el.classList.toggle("hidden", !S.trashCount); }
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (e.target.closest("[data-trash-empty]")) {
+      const ok = await modalConfirm("清空回收站", "清空后所有已删除布局都无法恢复，确定吗？", "清空", true);
+      if (!ok) return;
+      try {
+        await api("/api/trash/empty", { method: "POST" });
+        toast("回收站已清空");
+        await openTrash();
+        const el = $("#trashCount");
+        if (el) { el.textContent = "0"; el.classList.add("hidden"); }
+      } catch (err) { toast(err.message, true); }
+    }
+  };
+}
+
+
+/* ======================================================================
+ * 8. media library view
  * ==================================================================== */
 function mediaTypeLabel(t) { return ({ image: "图片", gif: "GIF", video: "视频" }[t]) || t; }
 
@@ -1159,6 +1915,7 @@ function playConfig() {
 
 function renderMedia() {
   const root = $("#viewRoot");
+  root.classList.remove("editor-root");
   const media = (S.state && S.state.media) || [];
   root.innerHTML = `
   <div class="card">
@@ -1284,7 +2041,7 @@ function tickMedia() {
 }
 
 /* ======================================================================
- * 7. pages & rotation view
+ * 9. pages & rotation view
  * ==================================================================== */
 function pageName(id) {
   const p = ((S.state && S.state.pages) || []).find((x) => x.id === id);
@@ -1293,6 +2050,7 @@ function pageName(id) {
 
 function renderPages() {
   const root = $("#viewRoot");
+  root.classList.remove("editor-root");
   const settings = (S.state && S.state.settings) || {};
   const layouts = (S.state && S.state.layouts) || [];
   const dev = currentDevice();
@@ -1372,10 +2130,11 @@ function tickPages() {
 }
 
 /* ======================================================================
- * 8. device info view (SFR / flash / logs / touch / offline slots)
+ * 10. device info view (SFR / flash / logs / touch / offline slots)
  * ==================================================================== */
 function renderDevice() {
   const root = $("#viewRoot");
+  root.classList.remove("editor-root");
   const dev = currentDevice();
   if (!dev) {
     root.innerHTML = '<div class="card" style="padding:36px;text-align:center">未检测到设备，插入 USB 屏幕后自动发现。</div>';
@@ -1429,7 +2188,7 @@ function renderTouchForm(dev) {
   if (!box) return;
   const touch = (dev.settings && dev.settings.touch) || {};
   const actions = (S.state && S.state.touch_actions) || ["next_page", "prev_page", "flip", "toggle_play", "stop_playback", "clear", "none"];
-  const labels = { next_page: "下一页", prev_page: "上一页", flip: "翻转 180°", toggle_play: "暂停/继续播放", stop_playback: "停止播放", clear: "清屏", none: "无操作" };
+  const labels = { next_page: "下一页", prev_page: "上一页", flip: "翻转 180°", toggle_play: "暂停/继续播放", stop_playback: "停止播放", next_media: "下一个媒体", clear: "清屏", none: "无操作" };
   const sel = (g, label) => `<div class="field-row" style="margin-bottom:8px"><label>${label}</label>
     <select data-touch-gesture="${g}">${actions.map((a) => `<option value="${esc(a)}" ${touch[g] === a ? "selected" : ""}>${esc(labels[a] || a)}</option>`).join("")}</select></div>`;
   box.innerHTML = sel("click", "单击") + sel("double", "双击") + sel("long", "长按");
@@ -1515,7 +2274,7 @@ function tickDevice() {
 }
 
 /* ======================================================================
- * 9. settings view
+ * 11. settings view
  * ==================================================================== */
 function deviceSettingsFormHtml(dev) {
   const ds = (dev && dev.settings) || {};
@@ -1533,7 +2292,7 @@ function deviceSettingsFormHtml(dev) {
   <label class="toggle-row"><span>水平镜像（软件）</span><input type="checkbox" id="devMirrorH" ${ds.mirror_h ? "checked" : ""}></label>
   <label class="toggle-row"><span>垂直镜像（软件）</span><input type="checkbox" id="devMirrorV" ${ds.mirror_v ? "checked" : ""}></label>
   <div class="btn-row" style="margin-top:10px"><button class="btn primary" data-action="save-device-settings">保存设备设置</button></div>
-  <div class="muted small" style="margin-top:8px">修改选项时右侧「虚拟屏幕」立即按新配置模拟真实屏幕的最终显示效果（未保存也可预览）。</div>`;
+  <div class="muted small" style="margin-top:8px">修改选项时右下角「虚拟屏幕」立即按新配置模拟真实屏幕的最终显示效果（未保存也可预览）。</div>`;
 }
 
 function settingsOverridesFromForm() {
@@ -1549,9 +2308,11 @@ function settingsOverridesFromForm() {
 
 function renderSettings() {
   const root = $("#viewRoot");
+  root.classList.remove("editor-root");
   const settings = (S.state && S.state.settings) || {};
   const dev = currentDevice();
   const app = (S.state && S.state.app) || {};
+  const pref = themePref();
   root.innerHTML = `
   <div class="grid-2">
     <section class="card">
@@ -1562,6 +2323,13 @@ function renderSettings() {
         <div class="field"><span>全局亮度 <span class="mono" id="setBrightVal">${settings.brightness ?? 100}%</span></span><input type="range" id="setBright" min="10" max="100" step="5" value="${settings.brightness ?? 100}"></div>
         <div class="field"><span>竖屏旋转方向</span>
           <select id="setPortraitRot"><option value="cw" ${settings.portrait_rotate === "cw" ? "selected" : ""}>顺时针 90°</option><option value="ccw" ${settings.portrait_rotate === "ccw" ? "selected" : ""}>逆时针 90°</option></select></div>
+      </div>
+      <div class="field"><span>界面主题（保存在此浏览器）</span>
+        <div class="seg" id="themeSeg">
+          <button type="button" data-theme-pref="dark" class="${pref === "dark" ? "active" : ""}">深色</button>
+          <button type="button" data-theme-pref="light" class="${pref === "light" ? "active" : ""}">浅色</button>
+          <button type="button" data-theme-pref="auto" class="${pref === "auto" ? "active" : ""}">跟随系统</button>
+        </div>
       </div>
       <label class="toggle-row"><span>自动轮播</span><input type="checkbox" id="setRotEnable" ${settings.rotation_enabled ? "checked" : ""}></label>
       <label class="toggle-row"><span>防烧屏（每帧随机偏移 1–2 px）</span><input type="checkbox" id="setAntiBurn" ${settings.anti_burn ? "checked" : ""}></label>
@@ -1580,7 +2348,7 @@ function renderSettings() {
   <div class="card" style="margin-top:14px">
     <div class="card-head"><h2>关于</h2></div>
     <dl class="kv" id="aboutKv"></dl>
-    <p class="muted small" style="margin:10px 0 0">修改选项时，右下角「虚拟屏幕」实时模拟真实屏幕的最终显示效果（180° 翻转、横竖屏、镜像、亮度），无需保存即可预览。</p>
+    <p class="muted small" style="margin:10px 0 0">修改显示选项时，右下角「虚拟屏幕」实时模拟真实屏幕的最终显示效果（180° 翻转、横竖屏、镜像、亮度），无需保存即可预览。</p>
   </div>`;
   const about = $("#aboutKv");
   if (about) {
@@ -1591,6 +2359,12 @@ function renderSettings() {
       ["服务端口", "8095 (可用 --port 修改)"],
     ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
   }
+  $$("[data-theme-pref]", root).forEach((b) => {
+    b.onclick = () => {
+      setThemePref(b.dataset.themePref);
+      $$("[data-theme-pref]", root).forEach((x) => x.classList.toggle("active", x.dataset.themePref === b.dataset.themePref));
+    };
+  });
   if (dev) {
     const bind = (id, handler) => { const el = $(id); if (el) { el.addEventListener("input", handler); el.addEventListener("change", handler); } };
     const live = () => {
@@ -1617,7 +2391,7 @@ function updateDockBadge(ov) {
 }
 
 /* ======================================================================
- * 10. API reference view
+ * 12. API reference view
  * ==================================================================== */
 const API_DOCS = [
   ["GET", "/api/health", "健康检查"],
@@ -1639,12 +2413,22 @@ const API_DOCS = [
   ["POST", "/api/devices/<id>/flash/slot", "烧录离线槽位：{slot:'offline_still'|'anim', media_id}"],
   ["GET", "/api/layouts", "布局列表"],
   ["GET", "/api/layouts/<id>", "读取布局"],
-  ["PUT", "/api/layouts/<id>", "保存布局（JSON）"],
+  ["PUT", "/api/layouts/<id>", "保存布局（JSON；可带 template_id 记录来源模板）"],
   ["POST", "/api/layouts/<id>/duplicate", "复制布局：{name}"],
-  ["DELETE", "/api/layouts/<id>", "删除布局"],
+  ["DELETE", "/api/layouts/<id>", "移到回收站（?permanent=1 彻底删除；被页面使用则拒绝）"],
+  ["GET", "/api/layouts/<id>/preview.png", "布局实时预览 PNG"],
   ["POST", "/api/preview?scale=4", "用给定布局 + 实时数据渲染预览 PNG"],
   ["POST", "/api/simulated?scale=3", "用给定布局模拟设备最终显示 PNG"],
-  ["GET", "/api/templates", "内置布局模板"],
+  ["GET", "/api/templates", "模板库：内置 + 自定义，含分类、使用数"],
+  ["GET", "/api/templates/<id>", "模板详情"],
+  ["GET", "/api/templates/<id>/preview.png?scale=2", "模板预览 PNG"],
+  ["POST", "/api/templates", "保存自定义模板：{name, category, description, layout, source_layout_id}"],
+  ["PUT", "/api/templates/<id>", "更新自定义模板（内置只读）"],
+  ["DELETE", "/api/templates/<id>", "删除自定义模板"],
+  ["GET", "/api/trash", "回收站：已删除的布局"],
+  ["POST", "/api/trash/<trash_id>/restore", "恢复回收站中的布局"],
+  ["DELETE", "/api/trash/<trash_id>", "彻底删除回收站条目"],
+  ["POST", "/api/trash/empty", "清空回收站"],
   ["GET", "/api/pages", "页面列表"],
   ["POST", "/api/pages", "新增页面：{name, layout, duration, enabled}"],
   ["PUT", "/api/pages/<id>", "更新页面"],
@@ -1662,6 +2446,7 @@ const API_DOCS = [
 
 function renderApi() {
   const root = $("#viewRoot");
+  root.classList.remove("editor-root");
   root.innerHTML = `
   <div class="card">
     <div class="card-head"><h2>REST API</h2><span class="badge">JSON · 可选 X-API-Token</span></div>
@@ -1676,6 +2461,14 @@ curl http://localhost:8095/api/state
 curl -X POST http://localhost:8095/api/devices/&lt;id&gt;/page \\
   -H 'Content-Type: application/json' -d '{"page_id":"overview"}'
 
+# 从模板新建布局（模板库：GET /api/templates）
+curl -X POST http://localhost:8095/api/templates \\
+  -H 'Content-Type: application/json' \\
+  -d '{"name":"我的总览","category":"自定义","layout_id":"overview"}'
+
+# 恢复回收站里的布局
+curl -X POST http://localhost:8095/api/trash/&lt;trash_id&gt;/restore
+
 # 播放视频
 curl -X POST http://localhost:8095/api/devices/&lt;id&gt;/play \\
   -H 'Content-Type: application/json' -d '{"media_id":"&lt;mid&gt;","fit":"contain","loop":true,"fps":12}'
@@ -1689,13 +2482,19 @@ curl -N http://localhost:8095/api/events</div>
 }
 
 /* ======================================================================
- * 11. bootstrap, global actions & keyboard
+ * 13. bootstrap, global actions & keyboard
  * ==================================================================== */
 async function globalAction(act, el) {
   const dev = currentDevice();
   const did = el.dataset.id || (dev && dev.id);
   try {
     switch (act) {
+      case "theme-toggle": {
+        const next = resolvedTheme() === "dark" ? "light" : "dark";
+        setThemePref(next);
+        toast(next === "light" ? "已切换到浅色模式" : "已切换到深色模式");
+        break;
+      }
       case "select-device": {
         S.deviceId = el.dataset.id;
         localStorage.setItem("msu2_device", S.deviceId);
@@ -1720,7 +2519,6 @@ async function globalAction(act, el) {
         break;
       case "flip": {
         if (!dev) return;
-        // read the freshest flip state so rapid double clicks toggle correctly
         const detail = await api(`/api/devices/${encodeURIComponent(dev.id)}`);
         const cur = detail.device && detail.device.settings ? detail.device.settings.flip : (dev.settings.flip ? 1 : 0);
         const res = await api(`/api/devices/${encodeURIComponent(dev.id)}/settings`, { method: "POST", json: { flip: cur ? 0 : 1 } });
@@ -1924,6 +2722,7 @@ async function globalAction(act, el) {
       }
       case "dock-toggle":
         S.dockCollapsed = !S.dockCollapsed;
+        localStorage.setItem("msu2_dock_collapsed", S.dockCollapsed ? "1" : "0");
         refreshDock();
         break;
       default:
@@ -1943,7 +2742,7 @@ function bindGlobalEvents() {
     const b = e.target.closest("[data-action]");
     if (b && !b.dataset.actHandled) {
       const act = b.dataset.action;
-      if (["select-device", "rescan", "reconnect", "flip", "clear", "page-prev", "page-next", "set-page",
+      if (["theme-toggle", "select-device", "rescan", "reconnect", "flip", "clear", "page-prev", "page-next", "set-page",
         "pb-toggle", "pb-stop", "media-play", "media-slideshow", "media-del", "page-add", "page-apply",
         "page-move", "page-del", "save-rotation", "dev-refresh", "load-sfr", "load-flash", "load-logs",
         "touch-save", "sim-touch", "flash-burn", "save-settings", "save-device-settings", "dock-toggle"].includes(act)) {
@@ -1953,11 +2752,16 @@ function bindGlobalEvents() {
   });
   document.addEventListener("keydown", (e) => {
     if (S.view !== "editor" || !S.layout) return;
+    const modalOpen = !$("#modal").classList.contains("hidden") || !$("#bigModal").classList.contains("hidden");
+    if (modalOpen) return;
+    const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); saveLayout(); return; }
     const tag = (e.target.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
-    const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
+    if ((e.ctrlKey || e.metaKey) && k === "d") { e.preventDefault(); if (selectedWidget()) widgetAction("dup"); return; }
+    if (e.key === "Escape") { selectWid(null); return; }
     const w = selectedWidget();
     if (!w) return;
     const step = e.shiftKey ? 5 : 1;
@@ -1968,15 +2772,28 @@ function bindGlobalEvents() {
       w.x = clamp(w.x + moves[e.key][0], 0, S.layout.width - w.w);
       w.y = clamp(w.y + moves[e.key][1], 0, S.layout.height - w.h);
       S.layoutDirty = true;
-      renderWidgetBoxes(); renderProps(); renderEditorChrome(); schedulePreview(80);
+      renderWidgetBoxes(); renderProps(); renderEditorChrome(); renderEditorSide(); schedulePreview(80);
     } else if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault();
       widgetAction("del");
     }
   });
+  window.addEventListener("resize", () => {
+    if (S.view !== "editor" || !S.layout) return;
+    if (S.zoomMode === "fit") {
+      updateCanvasSize(); renderWidgetBoxes(); refreshEditorPreview();
+    }
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (S.view === "editor" && S.layoutDirty) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 }
 
 async function init() {
+  initTheme();
   ensureDock();
   bindGlobalEvents();
   const savedView = localStorage.getItem("msu2_view") || "dashboard";
@@ -1988,10 +2805,7 @@ async function init() {
   setInterval(loadState, 1500);
   setInterval(loadMetrics, 1000);
   setInterval(() => {
-    if (S.view === "editor" && S.layout) {
-      refreshEditorPreview();
-      refreshDockFromLayout();
-    }
+    if (S.view === "editor" && S.layout) refreshEditorPreview();
   }, 1500);
 }
 

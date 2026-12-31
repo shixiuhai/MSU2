@@ -8,9 +8,9 @@
 | 层 | 文件 | 需要硬件 | 覆盖 |
 |---|---|---|---|
 | L1 单元 | `tests/test_protocol.py` | 否 | 6 字节包构造、帧编码/解码往返（随机/稀疏/稠密/残块/子窗口）、SFR TLV 解析、RGB565 转换 |
-| L1 单元 | `tests/test_renderer.py` | 否 | 布局校验/收敛、13 个内置模板渲染、模板变量、RGB565 量化、竖屏旋转/镜像/亮度、坏组件不崩 |
-| L2 API 集成 | `tests/test_api.py` | 否（模拟屏） | Flask 全套接口：布局 CRUD/预览、模拟屏、切页/清屏、媒体上传/图片/GIF/视频/幻灯片、页面 CRUD/排序、设置、触摸（单击/长按）、离线槽位（模拟 Flash）、日志、SSE、token 鉴权 |
-| L3 浏览器 E2E | `tests/e2e_web.js` | 真实服务（真机） | Playwright + Chrome：7 个页面逐页渲染、总览按钮、布局编辑器（新建/拖拽/缩放/属性/撤销重做/缩放/横竖屏/保存/应用/删除）、媒体上传+播放控制、页面 CRUD/排序、设备信息（SFR/Flash/日志）、设置+虚拟屏幕联动、响应式、无 console 错误 |
+| L1 单元 | `tests/test_renderer.py` | 否 | 布局校验/收敛、**39 个模板元数据/分类/12 种组件全覆盖/全部渲染**、模板变量、RGB565 量化、竖屏旋转/镜像/亮度、坏组件不崩 |
+| L2 API 集成 | `tests/test_api.py` | 否（模拟屏） | Flask 全套接口：布局 CRUD/预览、**模板库/自定义模板 CRUD/预览/使用计数、回收站恢复/彻底删除**、模拟屏、切页/清屏、媒体上传/图片/GIF/视频/幻灯片、页面 CRUD/排序、设置、触摸（单击/长按）、离线槽位（模拟 Flash）、日志、SSE、token 鉴权 |
+| L3 浏览器 E2E | `tests/e2e_web.js` | 真实服务（本机用模拟屏） | Playwright + Chrome：7 个页面逐页渲染、总览按钮、布局编辑器 v2.1（新建/拖拽/缩放/属性/撤销重做/适应缩放/横竖屏/对齐按钮/吸附参考线/图层/真机效果预览/保存/应用）、**模板库筛选搜索/模板新建含来源/另存自定义模板+删除、回收站删除→恢复→彻底删除、亮暗主题切换持久化**、媒体上传+播放控制、页面 CRUD/排序、设备信息（SFR/Flash/日志）、设置+虚拟屏幕联动、移动端编辑器、无 console 错误 |
 | L4 真机单元 | `tests/test_real_device.py` | 是（直连串口） | 握手/身份、SFR/ADC、Flash 目录、方向往返、发送真实渲染帧、编码往返 |
 | L5 真机综合 E2E | `tests/real_device_e2e.py` | 是（经运行中的服务） | 见 §4：33 项检查，含真机视频帧率实测、翻转/镜像/竖屏/亮度/防烧屏、Flash 备份→烧录→校验→恢复 |
 | L6 多架构冒烟 | 129（aarch64）ssh | 否（模拟屏） | 安装依赖、`python -m msu2_web` 启动、模拟屏渲染、API/预览输出 |
@@ -44,20 +44,37 @@ node tests/e2e_web.js http://127.0.0.1:8095
 .venv/bin/python -m msu2_web --sim --port 8095 --data /tmp/msu2-sim-data
 ```
 
-## 3. 结果汇总（2026-12-31 01:2x ~ 02:0x，提交前最终一轮）
+## 3. 结果汇总（2026-12-31 v2.1.0 最终一轮，17:15 ~ 17:28）
+
+> 设备状态：调研/重测期间 MSU2_MINI 未插在 248 上（07:34 断开，`lsusb` 无 `1a86`），
+> 因此 L4/L5 真机测试本轮未重跑；v2.1 只改了 Web 前端、模板目录、回收站与模板 API，
+> 设备层/协议层/渲染核心未改（v2.0.0 真机 6/6 + 33/33 结果仍然有效，见 §4）。
 
 | 套件 | 结果 | 备注 |
 |---|---|---|
-| `tests/test_protocol.py` | **16 / 16 PASS** | 帧解码器与编码器逐像素往返一致 |
-| `tests/test_renderer.py` | **13 / 13 PASS** | |
-| `tests/test_api.py` | **16 / 16 PASS** | 模拟屏；视频/幻灯片/触摸/烧录/鉴权/SSE/Flash 区域备份恢复 |
-| `tests/test_real_device.py` | **6 / 6 PASS** | 停服务后直连 `/dev/ttyACM0` |
-| `tests/e2e_web.js` | **28 / 28 PASS** | 真实设备服务；0 个浏览器 console 错误（含 Flash 备份链接断言） |
-| `tests/real_device_e2e.py` | **33 / 33 PASS** | 真机；Flash 已按字节恢复 |
-| `python3 -m unittest discover`（服务运行时） | **50 tests OK** | 其中真机单元自动 skip（串口被服务独占锁占用） |
-| ARM（129 aarch64）冒烟 | **43 PASS / 7 skipped**（共 50） | 无硬件，模拟屏；见 §6 |
+| `tests/test_protocol.py` | **16 / 16 PASS** | 帧编解码往返、TLV、RGB565（未改） |
+| `tests/test_renderer.py` | **17 / 17 PASS** | 新增 4 项模板目录测试（数量/分类/元数据/12 组件覆盖/全部渲染/隔离副本） |
+| `tests/test_api.py` | **18 / 18 PASS** | 新增 test_16 模板目录+自定义模板 CRUD/使用计数、test_17 回收站恢复/冲突/彻底删除 |
+| `python3 -m unittest discover -s tests`（248，服务运行中） | **57 tests OK**（skipped=6） | 6 项为真机单元（无设备自动 skip） |
+| `tests/e2e_web.js`（模拟屏服务 18095） | **37 / 37 PASS** | 0 个浏览器 console 错误；含 v2.1 新增 9 项交互测试 |
+| `tests/test_real_device.py` | 未重跑 | 设备未插；v2.0.0 为 6 / 6 PASS |
+| `tests/real_device_e2e.py` | 未重跑 | 设备未插；v2.0.0 为 33 / 33 PASS |
+| ARM（129 aarch64）冒烟 | **57 tests OK（skipped=7）** + 模拟屏服务 smoke | `/api/health` 2.1.0、模板 39 个、布局预览 6515 B、模板预览 3244 B |
+| 真机真机帧率/烧录等 | 见 §4（v2.0.0） | 协议/设备代码未变 |
 
-## 4. 真机综合 E2E 明细（33 项，全过）
+**v2.1 浏览器 E2E 新增覆盖（9 项新增 + 3 项改版）**
+
+- 编辑器：`align buttons + edge snap guides + undo`（对齐按钮、拖到左缘吸附并出现参考线、撤销）、
+  `layers tab selects, reorders and hides widgets`（图层选/隐藏/下移）、`real-device preview toggle`（真机效果预览）。
+- 模板：`open library, filter by category, search`（39 卡片、5 类、搜索“竖屏”得 2）、
+  `create layout from template with provenance`（默认名「大时钟 副本」、`template_id/template_name` 落盘、usage+1、Inspector 显示「来自模板」）、
+  `save current layout as custom template and delete it`（自定义模板出现在「自定义」分类、可删除）。
+- 回收站：`delete layout to trash, restore, then purge`（删除→回收站→恢复→再次删除→彻底删除）。
+- 主题：`toggle to light, persist across reload`（浅色表面纯白、刷新保持）、
+  `settings segmented control (auto / dark)`（跟随系统/深色）。
+- 响应式：`mobile viewport renders editor without horizontal overflow`；编辑器打开时虚拟屏幕 dock 隐藏。
+
+## 4. 真机综合 E2E 明细（33 项，全过；2026-12-31 凌晨 v2.0.0 真机）
 
 | 分组 | 检查项 | 实测证据 |
 |---|---|---|
@@ -98,13 +115,13 @@ node tests/e2e_web.js http://127.0.0.1:8095
 > 代码复制到 `/tmp/msu2-arm/MSU2`，venv 内用 aarch64 wheel 安装全部依赖（Flask 3.1.3 /
 > waitress / Pillow 12.3.0 / psutil / pyserial / numpy 2.2.6 / qrcode / lunardate）。
 
-| 检查 | 结果 |
+| 检查（v2.1.0，2026-12-31 17:27） | 结果 |
 |---|---|
-| `import msu2_web` + 全依赖导入 | OK，版本 2.0.0 |
-| `python -m msu2_web --sim --host 127.0.0.1 --port 18096` 启动 | OK，`/api/health` 返回 `ok: true, sim: true` |
-| `/api/state` 与 `/api/devices` | 模拟设备 `sim` 已连接，160×80 / P25D80（模拟） |
-| `/api/layouts/overview/preview.png` | 200，6696 字节 PNG |
-| `unittest discover`（protocol / renderer / api） | 50 tests，OK（skipped=7：真机单元 + 串口相关） |
+| 同步 v2.1 源码后 `unittest discover`（protocol / renderer / api） | **57 tests，OK（skipped=7：真机单元 + 串口相关）** |
+| `PYTHONPATH=src python -m msu2_web --sim --port 18096` 启动 | OK，`/api/health` 返回 `ok: true, sim: true, version: 2.1.0` |
+| `/api/templates` | 39 个模板，分类 `['监控','时钟','信息','展示','极简']` |
+| `/api/layouts/overview/preview.png` | 200，6515 字节 PNG |
+| `/api/templates/tpl-clock/preview.png?scale=2` | 200，3244 字节 PNG |
 
 说明：129 的 1 GB 内存下首次 pip 下载 numpy 曾卡住，换清华镜像并加 `--timeout 30`
 后完成；安装脚本 `deploy/install.sh` 在内存紧张的 ARM 板上建议放到后台执行。
@@ -124,12 +141,18 @@ node tests/e2e_web.js http://127.0.0.1:8095
    通过握手直接接入后版本显示 `?`；等设备空闲 5 s 重新广播或重启服务后恢复 `01`。不影响功能。
 5. **硬件背光**：MSU2_MINI 无 PWM；亮度为软件压暗。
 6. 浏览器 E2E 与真机 E2E 需串行执行（都会操作同一台设备和同一份数据）。
+7. **v2.1 重测时设备未插**：真机单元/综合 E2E 未在本轮执行（协议/设备代码未改，v2.0.0 结果仍有效）；
+   下次插上设备后可补跑 `tests/test_real_device.py` 与 `tests/real_device_e2e.py`。
+8. 布局编辑器未做框选多选与等间距分布；触摸/手机端只保证可用不溢出。
+9. 固件结论见 `docs/research-firmware-2026-12-31.md`：保持原厂 MSN v1 固件，不升级、不重写。
 
 ## 8. 截图与产物
 
-- UI：`docs/screenshots/dashboard.png`、`editor.png`、`media.png`、`pages.png`、`device.png`、
-  `settings.png`、`api.png`
-- 真机画面（设备预览接口导出）：`docs/screenshots/page-overview.png`、`page-process-cpu.png`、
+- UI（v2.1 深色 + 浅色）：`docs/screenshots/dashboard.png`、`dashboard-light.png`、`editor.png`、
+  `editor-light.png`、`templates.png`、`media.png`、`pages.png`、`device.png`、`settings.png`、`api.png`
+- 真机画面（设备预览接口导出，v2.0.0）：`docs/screenshots/page-overview.png`、`page-process-cpu.png`、
   `page-process-mem.png`、`page-disk-net.png`
 - 模拟一致性：`docs/screenshots/static-normal.png`、`static-flip180.png`、`static-portrait.png`
-- E2E 过程截图：`/tmp/msu2-e2e/`；真机测试产物：`/tmp/msu2-real/`（含 `offline-still-backup.bin`）
+- E2E 过程截图：`/tmp/msu2-e2e-new/`（01 dashboard、02 editor、09 templates、10 editor-template-layout、
+  11-12 浅色、13 settings、14 mobile-editor 等）；真机测试产物：`/tmp/msu2-real/`（含 `offline-still-backup.bin`）
+- 调研文档：`docs/research-ui-2026-12-31.md`、`docs/research-firmware-2026-12-31.md`

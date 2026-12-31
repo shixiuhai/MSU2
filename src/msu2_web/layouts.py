@@ -145,9 +145,12 @@ class Store:
         self.data_dir = os.path.abspath(data_dir)
         self.layouts_dir = os.path.join(self.data_dir, "layouts")
         self.media_dir = os.path.join(self.data_dir, "media")
+        self.trash_dir = os.path.join(self.data_dir, "trash")
+        self.templates_path = os.path.join(self.data_dir, "templates.json")
         self.state_path = os.path.join(self.data_dir, "state.json")
         os.makedirs(self.layouts_dir, exist_ok=True)
         os.makedirs(self.media_dir, exist_ok=True)
+        os.makedirs(self.trash_dir, exist_ok=True)
         self.lock = threading.RLock()
         self.state: dict = {}
         self._load_or_seed()
@@ -206,13 +209,16 @@ class Store:
                         lay = json.load(f)
                 except Exception:
                     continue
-                out.append({
+                entry = {
                     "id": fn[:-5],
                     "name": lay.get("name", fn[:-5]),
                     "width": lay.get("width", 160),
                     "height": lay.get("height", 80),
                     "widget_count": len(lay.get("widgets") or []),
-                })
+                }
+                if lay.get("template_id"):
+                    entry["template_id"] = lay.get("template_id")
+                out.append(entry)
         return out
 
     def get_layout(self, layout_id: str) -> Optional[dict]:
@@ -239,16 +245,111 @@ class Store:
             self._write_layout_file(lid, cleaned)
             return cleaned
 
-    def delete_layout(self, layout_id: str) -> bool:
+    def delete_layout(self, layout_id: str, permanent: bool = False) -> bool:
+        """Delete a layout. By default it is moved to the trash (recoverable)."""
         with self.lock:
             used = [pg for pg in self.state.get("pages", []) if pg.get("layout") == layout_id]
             if used:
                 raise ValueError("布局正在被页面使用，请先删除或修改相关页面")
             path = self._layout_path(layout_id)
+            if not os.path.exists(path):
+                return False
+            if permanent:
+                os.unlink(path)
+                return True
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    lay = json.load(f)
+            except Exception:
+                lay = {"id": layout_id, "name": layout_id, "width": 160, "height": 80,
+                       "widgets": []}
+            now = time.time()
+            trash_id = f"{_slug(layout_id)}-{int(now * 1000)}"
+            n = 2
+            while os.path.exists(self._trash_path(trash_id)):
+                trash_id = f"{_slug(layout_id)}-{int(now * 1000)}-{n}"
+                n += 1
+            atomic_write_json(self._trash_path(trash_id), {
+                "trash_id": trash_id, "deleted_at": now, "layout": lay,
+            })
+            os.unlink(path)
+            return True
+
+    # ---- trash (回收站) -------------------------------------------------
+    def _trash_path(self, trash_id: str) -> str:
+        return os.path.join(self.trash_dir, f"{_slug(trash_id)}.json")
+
+    def list_trash(self) -> list[dict]:
+        out = []
+        with self.lock:
+            for fn in os.listdir(self.trash_dir):
+                if not fn.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(self.trash_dir, fn), "r", encoding="utf-8") as f:
+                        item = json.load(f)
+                except Exception:
+                    continue
+                lay = item.get("layout") or {}
+                out.append({
+                    "trash_id": fn[:-5],
+                    "id": lay.get("id") or item.get("id") or fn[:-5],
+                    "name": lay.get("name") or item.get("name") or fn[:-5],
+                    "width": lay.get("width", 160),
+                    "height": lay.get("height", 80),
+                    "widget_count": len(lay.get("widgets") or []),
+                    "deleted_at": item.get("deleted_at", 0),
+                    "layout": lay,
+                })
+        out.sort(key=lambda x: x.get("deleted_at") or 0, reverse=True)
+        return out
+
+    def restore_trash(self, trash_id: str) -> dict:
+        with self.lock:
+            path = self._trash_path(trash_id)
+            if not os.path.exists(path):
+                raise KeyError(trash_id)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    item = json.load(f)
+            except Exception:
+                raise ValueError("回收站条目已损坏")
+            lay = item.get("layout")
+            if not isinstance(lay, dict):
+                raise ValueError("回收站条目没有布局内容")
+            lid = _slug(lay.get("id") or item.get("id") or "", "layout")
+            original = lid
+            n = 2
+            while os.path.exists(self._layout_path(lid)):
+                lid = f"{original}-{n}"
+                n += 1
+            lay = copy.deepcopy(lay)
+            lay["id"] = lid
+            if lid != original:
+                lay["name"] = (str(lay.get("name") or original) + "（恢复）")[:60]
+            saved = self.save_layout(lay, lid)
+            os.unlink(path)
+            return saved
+
+    def purge_trash(self, trash_id: str) -> bool:
+        with self.lock:
+            path = self._trash_path(trash_id)
             if os.path.exists(path):
                 os.unlink(path)
                 return True
         return False
+
+    def empty_trash(self) -> int:
+        removed = 0
+        with self.lock:
+            for fn in os.listdir(self.trash_dir):
+                if fn.endswith(".json"):
+                    try:
+                        os.unlink(os.path.join(self.trash_dir, fn))
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
 
     def duplicate_layout(self, layout_id: str, new_name: Optional[str] = None) -> dict:
         src = self.get_layout(layout_id)
@@ -265,6 +366,118 @@ class Store:
             new["id"] = lid
             new["name"] = (new_name or (src.get("name", layout_id) + " 副本"))[:60]
             return self.save_layout(new, lid)
+
+    # ------------------------------------------------------------------
+    # custom templates (data/templates.json) — built-ins live in defaults.py
+    # ------------------------------------------------------------------
+    def _load_custom_templates(self) -> list[dict]:
+        if not os.path.exists(self.templates_path):
+            return []
+        try:
+            with open(self.templates_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return []
+        items = data.get("templates") if isinstance(data, dict) else data
+        return items if isinstance(items, list) else []
+
+    def _write_custom_templates(self, items: list[dict]) -> None:
+        atomic_write_json(self.templates_path, {"templates": items, "updated": time.time()})
+
+    def list_custom_templates(self) -> list[dict]:
+        with self.lock:
+            return copy.deepcopy(self._load_custom_templates())
+
+    def get_custom_template(self, template_id: str) -> Optional[dict]:
+        for t in self.list_custom_templates():
+            if t.get("id") == template_id:
+                return t
+        return None
+
+    def save_custom_template(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("模板数据必须是 JSON 对象")
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("模板名称不能为空")
+        base_layout = payload.get("layout")
+        if not isinstance(base_layout, dict):
+            src_id = payload.get("layout_id")
+            base_layout = self.get_layout(str(src_id)) if src_id else None
+            if not isinstance(base_layout, dict):
+                raise ValueError("缺少布局内容（layout 或 layout_id）")
+        with self.lock:
+            items = self._load_custom_templates()
+            existing = {t.get("id") for t in items}
+            tid = _slug(payload.get("id") or "", "")
+            if not tid or not tid.startswith("tpl-c-"):
+                base = _slug(name, "template")[:32]
+                tid = "tpl-c-" + base
+                n = 2
+                while tid in existing:
+                    tid = f"tpl-c-{base}-{n}"
+                    n += 1
+            cleaned = validate_layout(copy.deepcopy(base_layout), tid)
+            cleaned["id"] = tid
+            cleaned["name"] = name[:60]
+            cleaned["category"] = (str(payload.get("category") or "自定义").strip()[:20]
+                                   or "自定义")
+            cleaned["description"] = str(payload.get("description") or "")[:200]
+            cleaned["builtin"] = False
+            cleaned["widget_count"] = len(cleaned.get("widgets") or [])
+            if payload.get("source_layout_id"):
+                cleaned["source_layout_id"] = str(payload["source_layout_id"])[:80]
+            cleaned.pop("template_id", None)
+            cleaned.pop("template_name", None)
+            cleaned["created"] = time.time()
+            cleaned["updated"] = cleaned["created"]
+            items = [t for t in items if t.get("id") != tid] + [cleaned]
+            self._write_custom_templates(items)
+            return copy.deepcopy(cleaned)
+
+    def update_custom_template(self, template_id: str, payload: dict) -> dict:
+        with self.lock:
+            items = self._load_custom_templates()
+            cur = next((t for t in items if t.get("id") == template_id), None)
+            if cur is None:
+                raise KeyError(template_id)
+            merged = copy.deepcopy(cur)
+            if "name" in payload:
+                name = str(payload.get("name") or "").strip()
+                if not name:
+                    raise ValueError("模板名称不能为空")
+                merged["name"] = name[:60]
+            if "description" in payload:
+                merged["description"] = str(payload.get("description") or "")[:200]
+            if "category" in payload:
+                merged["category"] = (str(payload.get("category") or "自定义").strip()[:20]
+                                      or "自定义")
+            if isinstance(payload.get("layout"), dict):
+                lay = copy.deepcopy(payload["layout"])
+                lay["id"] = template_id
+                cleaned = validate_layout(lay, template_id)
+                for k in ("name", "category", "description", "builtin", "created",
+                          "source_layout_id"):
+                    cleaned[k] = merged.get(k)
+                cleaned["builtin"] = False
+                cleaned["widget_count"] = len(cleaned.get("widgets") or [])
+                merged = cleaned
+            merged["id"] = template_id
+            merged["builtin"] = False
+            merged["widget_count"] = len(merged.get("widgets") or [])
+            merged["updated"] = time.time()
+            items = [t for t in items if t.get("id") != template_id] + [merged]
+            self._write_custom_templates(items)
+            return copy.deepcopy(merged)
+
+    def delete_custom_template(self, template_id: str) -> bool:
+        with self.lock:
+            items = self._load_custom_templates()
+            new = [t for t in items if t.get("id") != template_id]
+            if len(new) == len(items):
+                return False
+            self._write_custom_templates(new)
+            return True
 
     # ------------------------------------------------------------------
     # pages

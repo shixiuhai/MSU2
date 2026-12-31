@@ -41,12 +41,12 @@
 | `device.py` | 串口设备封装：端口发现、打开+握手、SFR 信息读取、ADC、Flash 读写、帧发送；`SimulatedDevice` 无硬件仿真 | `list_serial_ports`、`candidate_ports`、`MSU2Device`、`SimulatedDevice` |
 | `metrics.py` | 主机指标采集线程（1 Hz）：CPU 总/每核/频率/Load、内存/Swap、磁盘使用与 IO、网络速率、温度/传感器、电池、进程 Top CPU/内存、uptime、农历、可选 ping/天气/媒体播放信息；维护 `history` 环形队列 | `MetricsCollector.sample/snapshot/history_for` |
 | `renderer.py` | 把 `layout + metrics` 画成 PIL 图像：字体查找（Noto CJK / 文泉驿 / DejaVu）、12 种组件渲染、模板变量、颜色/对齐、RGB565 量化、设备变换（旋转/镜像/亮度/防烧屏） | `Renderer.render`、`preview_image`、`transform_for_device`、`template_context` |
-| `defaults.py` | 内置布局（横/竖总览、进程榜、磁盘网络、时钟、IP 二维码、主机信息、跑马灯、天气、仪表盘）、默认页面与设置 | `SEED_LAYOUTS`、`SEED_PAGES`、`TEMPLATES` |
-| `layouts.py` | 持久化：`data/layouts/*.json`、`data/state.json`；校验与清理非法布局；原子写盘（临时文件 + `os.replace`） | `Store`、`validate_layout`、`validate_widget` |
+| `defaults.py` | 内置布局、默认页面与设置、**39 个分类模板目录**（监控/时钟/信息/展示/极简，横屏 25 + 竖屏 14，带 `category`/`description`/`builtin`） | `SEED_LAYOUTS`、`SEED_PAGES`、`TEMPLATES`、`get_templates()` |
+| `layouts.py` | 持久化：`data/layouts/*.json`、`data/state.json`、`data/templates.json`（自定义模板）、`data/trash/`（软删除回收站）；校验与清理非法布局；原子写盘（临时文件 + `os.replace`） | `Store`、`validate_layout`、`validate_widget` |
 | `media.py` | 媒体库：上传/探测（PIL/ffprobe）/缩略图；`Playback` 帧生成器（图片/GIF/视频 ffmpeg/幻灯片） | `MediaLibrary`、`Playback.frames()` |
 | `service.py` | 业务编排：设备管理器、worker、轮播、播放线程、触摸状态机、离线烧录任务、预览 PNG、状态快照 | `Service`、`DeviceHandle` |
 | `server.py` | HTTP 层：所有 `/api/*` 路由、静态文件、可选 token、SSE、`waitress.serve`、`main()` 参数与 `.env` | `create_app`、`main`、`load_env_file` |
-| `static/` | 前端：单页应用（无构建、无 CDN）；布局编辑器拖拽/缩放/属性面板/撤销重做；虚拟屏幕小窗 | `index.html`、`app.js`、`style.css` |
+| `static/` | 前端：单页应用（无构建、无 CDN）；深/浅/跟随系统主题（CSS 变量令牌）；布局编辑器 v2.1（组件库/图层、自动适应画布、对齐参考线、三栏 Inspector）；模板库弹窗；回收站；虚拟屏幕小窗 | `index.html`、`app.js`、`style.css` |
 
 ## 3. 线程模型与并发
 
@@ -130,6 +130,19 @@ worker 循环 ──► 异常/断开 → device.close() → alive=False → 管
 指标 key（`METRIC_OPTIONS`）：`cpu, mem, swap, disk, temp, net_down, net_up, disk_read, disk_write,
 load1, cpu_freq, battery, ping, uptime, processes`。格式化规则在 `renderer.format_metric`。
 
+**组件 / 模板 / 布局的关系（v2.1）**
+
+- **组件（widget）**：布局里的最小单元，12 种，定义见上表；编辑器左侧「组件库」添加。
+- **模板（template）**：由组件预排好的成品方案，字段 = 布局字段（`width/height/background/widgets`）
+  + `category`、`description`、`builtin`、`widget_count`、`usage`（由 service 计算：有多少布局的
+  `template_id` 指向它）。内置模板在 `defaults.py`（只读，id 前缀 `tpl-`）；自定义模板存
+  `data/templates.json`（id 前缀 `tpl-c-`，可 PUT/DELETE）。
+- **布局（layout）**：用户可编辑的实例。用模板新建时**复制**模板内容并通过 `template_id` /
+  `template_name` 记录来源（仅溯源，不与模板联动：修改布局不改模板，删除模板不影响布局）。
+- **回收站**：`Store.delete_layout()` 默认把布局 JSON 写入 `data/trash/<id>-<毫秒>.json`
+  （`{trash_id, deleted_at, layout}`）并删除原文件；`restore_trash()` 恢复（id 冲突时自动加 `-2` 后缀并给名称加「（恢复）」）；
+  `?permanent=1` 跳过回收站直接删除。被页面引用的布局仍然拒绝删除。
+
 **添加新组件**：① `renderer.py` 的 `Renderer._draw_widget` 分发 → 新增 `_draw_xxx`；② `layouts.WIDGET_TYPES`
 加入类型名；③ `defaults.py` 加模板（可选）；④ `static/app.js` 的 `PALETTE / WIDGET_NAMES / defaultWidget /
 fieldDefs` 补上 UI。⑤ `tests/test_renderer.py` 补渲染测试。
@@ -159,12 +172,20 @@ fieldDefs` 补上 UI。⑤ `tests/test_renderer.py` 补渲染测试。
 | GET | `/api/devices/<id>/sfr` | SFR 变量表 + 值 |
 | GET | `/api/devices/<id>/flash` | Flash 分区 + 离线目录（读 0x0FFE00） |
 | POST | `/api/devices/<id>/flash/slot` | `{slot:"offline_still"|"anim", media_id}` 启动烧录任务（异步，进度在 state.devices[].flash_job） |
-| GET/PUT/DELETE | `/api/layouts[/<id>]` | 布局列表/读取/保存/删除 |
+| GET/PUT/DELETE | `/api/layouts[/<id>]` | 布局列表/读取/保存/删除（DELETE 默认移入回收站，`?permanent=1` 彻底删除） |
 | POST | `/api/layouts/<id>/duplicate` | `{name}` 复制 |
 | GET | `/api/layouts/<id>/preview.png?scale=4` | 已保存布局的实时预览 |
 | POST | `/api/preview?scale=4` | `{layout}` → 实时数据渲染 PNG（编辑器用） |
-| POST | `/api/simulated?scale=3` | `{layout, device_id, flip, orientation, mirror_h, mirror_v, brightness}` → 最终显示模拟 PNG（编辑器虚拟屏用） |
-| GET | `/api/templates` | 内置模板列表 |
+| POST | `/api/simulated?scale=3` | `{layout, device_id, flip, orientation, mirror_h, mirror_v, brightness}` → 最终显示模拟 PNG（编辑器「真机效果」用） |
+| GET | `/api/templates` | 模板列表（内置 + 自定义），含 `categories`、`category`、`description`、`widget_count`、`usage` |
+| GET | `/api/templates/<id>` | 模板详情（含完整 widgets） |
+| GET | `/api/templates/<id>/preview.png?scale=2` | 用实时数据渲染模板预览 PNG（模板库缩略图） |
+| POST | `/api/templates` | 保存自定义模板 `{name, category, description, layout, source_layout_id}`；`layout` 可换成 `layout_id`；内置 id 只读（400） |
+| PUT/DELETE | `/api/templates/<id>` | 更新/删除自定义模板（内置模板 400） |
+| GET | `/api/trash` | 回收站条目（`trash_id/name/width/height/widget_count/deleted_at/layout`） |
+| POST | `/api/trash/<trash_id>/restore` | 恢复布局（id 冲突自动改名） |
+| DELETE | `/api/trash/<trash_id>` | 彻底删除回收站条目 |
+| POST | `/api/trash/empty` | 清空回收站 |
 | GET/POST/PUT/DELETE | `/api/pages[/<id>]`、`/api/pages/reorder` | 页面 CRUD 与排序 |
 | GET/POST | `/api/settings` | 全局设置 |
 | GET/POST/DELETE | `/api/media[/<id>][/thumb|/file]` | 媒体上传/列表/缩略图/删除 |
@@ -225,6 +246,7 @@ worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
 ```
 
 写入使用 `tempfile.mkstemp` + `os.replace` 原子替换；启动时对缺失字段用默认值补齐（向前兼容）。
+自定义模板在 `data/templates.json`（`{"templates":[...], "updated":...}`）；回收站在 `data/trash/`，每项一个 JSON。
 
 ## 10. 多架构与依赖
 
@@ -236,8 +258,8 @@ worker 每 80 ms 读 `ADC ch9`（空闲 ~3965，阈值 = 空闲 − 200）：
 ## 11. 测试策略
 
 - `tests/test_protocol.py`：包格式、帧编解码往返（随机/稀疏/稠密/残块）、SFR 解析。
-- `tests/test_renderer.py`：布局校验、所有内置模板渲染、模板变量、RGB565 量化、旋转/镜像/亮度。
-- `tests/test_api.py`：模拟屏 + Flask test client 跑完整 API 流程（布局、页面、媒体、播放、触摸、烧录、鉴权、SSE）。
-- `tests/e2e_web.js`：Playwright + Chrome 打开真实页面，逐页逐按钮验证 UI 与后端联动、无 console error、截图。
+- `tests/test_renderer.py`：布局校验、39 个模板元数据/分类/组件覆盖/全部渲染、模板变量、RGB565 量化、旋转/镜像/亮度。
+- `tests/test_api.py`：模拟屏 + Flask test client 跑完整 API 流程（布局、模板 CRUD/预览/使用计数、回收站恢复/彻底删除、页面、媒体、播放、触摸、烧录、鉴权、SSE）。
+- `tests/e2e_web.js`：Playwright + Chrome 打开真实页面，逐页逐按钮验证 UI 与后端联动、无 console error、截图（含编辑器 v2.1 对齐/图层/真机预览、模板库/自定义模板、回收站、亮暗主题、移动端编辑器）。
 - `tests/test_real_device.py`：真机（`/dev/ttyACM0`）只读测试 + 小帧发送 + 方向翻转恢复；无设备自动跳过。
 - 手工/脚本真机 E2E：通过运行中的服务（8095）切换页面、播放媒体、模拟预览、设置翻转等（见 `docs/testing.md`）。

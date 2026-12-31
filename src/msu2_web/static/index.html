@@ -1,9 +1,21 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0c11">
   <title>MSU2 Web Console</title>
+  <script>
+    /* Resolve theme before first paint to avoid a flash of the wrong palette. */
+    (function () {
+      var pref = "dark";
+      try { pref = localStorage.getItem("msu2_theme") || "dark"; } catch (e) { /* ignore */ }
+      var dark = pref === "dark" ||
+        (pref === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.dataset.themePref = pref;
+    })();
+  </script>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -63,6 +75,10 @@
         <p id="viewSub" class="sub">实时画面与主机状态</p>
       </div>
       <div class="topbar-right">
+        <button class="icon-btn theme-toggle" id="themeToggle" data-action="theme-toggle" title="切换浅色 / 深色" aria-label="切换主题">
+          <svg class="ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
+          <svg class="ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+        </button>
         <div id="devicePicker" class="device-picker"></div>
         <div id="connPill" class="pill"><span class="dot"></span><span>检测中…</span></div>
       </div>
@@ -73,6 +89,7 @@
 
 <div id="toast" class="toast"></div>
 <div id="modal" class="modal hidden"></div>
+<div id="bigModal" class="overlay hidden"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

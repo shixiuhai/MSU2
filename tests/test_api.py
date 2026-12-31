@@ -82,7 +82,7 @@ class ApiTests(unittest.TestCase):
     def test_01_health_state_templates(self):
         h = self.c.get("/api/health").get_json()
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "2.0.0")
+        self.assertEqual(h["version"], "2.1.0")
         st = self.c.get("/api/state").get_json()
         self.assertTrue(st["app"]["sim"])
         dev = st["devices"][0]
@@ -92,8 +92,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([p["id"] for p in st["pages"]],
                          ["overview", "process-cpu", "process-mem", "disk-net"])
         self.assertGreaterEqual(len(st["layouts"]), 7)
-        tpl = self.c.get("/api/templates").get_json()["templates"]
-        self.assertGreaterEqual(len(tpl), 10)
+        tr = self.c.get("/api/templates").get_json()
+        self.assertGreaterEqual(len(tr["templates"]), 35)
+        self.assertIn("监控", tr["categories"])
+        self.assertEqual({t["category"] for t in tr["templates"]}, set(tr["categories"]))
         m = self.c.get("/api/metrics").get_json()
         self.assertIn("cpu", m)
         self.assertIn("top_cpu", m)
@@ -380,6 +382,116 @@ class ApiTests(unittest.TestCase):
         finally:
             self.c.post("/api/settings", json={"web_token": ""}, headers={"X-API-Token": "secret123"})
         self.assertEqual(self.c.get("/api/state").status_code, 200)
+
+
+    def test_16_templates_catalog_and_custom_crud(self):
+        r = self.c.get("/api/templates").get_json()
+        self.assertGreaterEqual(len(r["templates"]), 35)
+        self.assertIn("监控", r["categories"])
+        by_id = {t["id"]: t for t in r["templates"]}
+        clock = by_id["tpl-clock"]
+        self.assertTrue(clock["builtin"])
+        self.assertEqual(clock["category"], "时钟")
+        self.assertGreaterEqual(clock["widget_count"], 3)
+        # detail + preview
+        d = self.c.get("/api/templates/tpl-clock").get_json()["template"]
+        self.assertEqual(d["name"], "大时钟")
+        pv = self.c.get("/api/templates/tpl-clock/preview.png?scale=2")
+        self.assertEqual(pv.status_code, 200)
+        self.assertEqual(pv.mimetype, "image/png")
+        self.assertEqual(Image.open(io.BytesIO(pv.data)).size, (320, 160))
+        self.assertEqual(self.c.get("/api/templates/tpl-nope").status_code, 404)
+        # built-ins are read-only
+        self.assertEqual(self.c.delete("/api/templates/tpl-clock").status_code, 400)
+        self.assertEqual(self.c.put("/api/templates/tpl-clock", json={"name": "x"}).status_code, 400)
+        self.assertEqual(self.c.post("/api/templates", json={"id": "tpl-clock", "name": "x",
+                                                             "layout_id": "overview"}).status_code, 400)
+        # save a custom template from the overview layout
+        r = self.c.post("/api/templates", json={"name": "测试自定义模板", "category": "自定义",
+                                                "description": "单测模板", "layout_id": "overview"})
+        self.assertEqual(r.status_code, 200)
+        tpl = r.get_json()["template"]
+        tid = tpl["id"]
+        self.assertFalse(tpl["builtin"])
+        self.assertEqual(tpl["widget_count"], 8)
+        list2 = self.c.get("/api/templates").get_json()["templates"]
+        self.assertTrue(any(t["id"] == tid and not t["builtin"] for t in list2))
+        # create a layout from it and check usage + provenance
+        lay = dict(tpl)
+        lay["id"] = "t-from-tpl"
+        lay["name"] = "来自模板的布局"
+        lay["template_id"] = tid
+        lay["template_name"] = tpl["name"]
+        for k in ("builtin", "category", "description", "widget_count", "usage"):
+            lay.pop(k, None)
+        r = self.c.put("/api/layouts/t-from-tpl", json=lay)
+        self.assertEqual(r.status_code, 200)
+        saved = r.get_json()["layout"]
+        self.assertEqual(saved["template_id"], tid)
+        listed = {t["id"]: t for t in self.c.get("/api/templates").get_json()["templates"]}
+        self.assertEqual(listed[tid]["usage"], 1)
+        lrows = self.c.get("/api/layouts").get_json()["layouts"]
+        self.assertEqual([l for l in lrows if l["id"] == "t-from-tpl"][0]["template_id"], tid)
+        # update custom template
+        r = self.c.put(f"/api/templates/{tid}", json={"name": "改名模板", "description": "改过"})
+        self.assertEqual(r.get_json()["template"]["name"], "改名模板")
+        # delete custom template; layout survives
+        self.assertTrue(self.c.delete(f"/api/templates/{tid}").get_json()["ok"])
+        self.assertEqual(self.c.get(f"/api/templates/{tid}").status_code, 404)
+        self.assertEqual(self.c.get("/api/layouts/t-from-tpl").status_code, 200)
+        # cleanup layout (soft delete -> trash)
+        self.assertTrue(self.c.delete("/api/layouts/t-from-tpl").get_json()["ok"])
+        self.c.post("/api/trash/empty")
+        # validation
+        self.assertEqual(self.c.post("/api/templates", json={"name": ""}).status_code, 400)
+        self.assertEqual(self.c.post("/api/templates", json={"name": "无布局"}).status_code, 400)
+
+    def test_17_layout_trash_restore_and_purge(self):
+        self.c.post("/api/trash/empty")
+        base = {"id": "t-trash", "name": "回收站测试", "width": 160, "height": 80,
+                "background": "#000000", "widgets": [
+                    {"id": "a", "type": "text", "x": 2, "y": 2, "w": 60, "h": 12, "text": "hi"}]}
+        self.assertEqual(self.c.put("/api/layouts/t-trash", json=base).status_code, 200)
+        r = self.c.delete("/api/layouts/t-trash").get_json()
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["trashed"])
+        self.assertEqual(self.c.get("/api/layouts/t-trash").status_code, 404)
+        items = self.c.get("/api/trash").get_json()["items"]
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it["name"], "回收站测试")
+        self.assertEqual(it["widget_count"], 1)
+        self.assertEqual(it["layout"]["widgets"][0]["text"], "hi")
+        # restore
+        r = self.c.post(f"/api/trash/{it['trash_id']}/restore")
+        self.assertEqual(r.status_code, 200)
+        restored = r.get_json()["layout"]
+        self.assertEqual(restored["id"], "t-trash")
+        self.assertEqual(self.c.get("/api/layouts/t-trash").status_code, 200)
+        self.assertEqual(self.c.get("/api/trash").get_json()["items"], [])
+        # restore id conflict: recreate t-trash, delete it, recreate again, restore -> suffixed id
+        self.c.delete("/api/layouts/t-trash")
+        trash_id = self.c.get("/api/trash").get_json()["items"][0]["trash_id"]
+        self.c.put("/api/layouts/t-trash", json=base)
+        r = self.c.post(f"/api/trash/{trash_id}/restore")
+        restored2 = r.get_json()["layout"]
+        self.assertNotEqual(restored2["id"], "t-trash")
+        self.assertTrue(restored2["name"].endswith("（恢复）"))
+        # purge a trash item
+        self.c.delete("/api/layouts/t-trash")
+        items = self.c.get("/api/trash").get_json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(self.c.delete(f"/api/trash/{items[0]['trash_id']}").get_json()["ok"])
+        self.assertEqual(self.c.get("/api/trash").get_json()["items"], [])
+        # permanent delete skips trash
+        self.c.put("/api/layouts/t-trash", json=base)
+        r = self.c.delete("/api/layouts/t-trash?permanent=1").get_json()
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["trashed"])
+        self.assertEqual(self.c.get("/api/trash").get_json()["items"], [])
+        # cleanup conflict-restored layout
+        self.c.delete("/api/layouts/" + restored2["id"])
+        self.c.post("/api/trash/empty")
 
 
 if __name__ == "__main__":

@@ -739,6 +739,65 @@ class Service:
             return None
         return self.layout_preview_png(layout, scale=scale)
 
+    # ------------------------------------------------------------------
+    # templates (built-in catalog + user-saved custom templates)
+    # ------------------------------------------------------------------
+    def _template_usage(self) -> dict:
+        usage = {}
+        for lay in self.store.list_layouts():
+            tid = lay.get("template_id")
+            if tid:
+                usage[tid] = usage.get(tid, 0) + 1
+        return usage
+
+    def list_templates(self) -> list[dict]:
+        usage = self._template_usage()
+        out = []
+        for t in D.get_templates():
+            t["usage"] = usage.get(t["id"], 0)
+            out.append(t)
+        for t in self.store.list_custom_templates():
+            t = copy.deepcopy(t)
+            t["builtin"] = False
+            t["widget_count"] = len(t.get("widgets") or [])
+            t["usage"] = usage.get(t["id"], 0)
+            out.append(t)
+        return out
+
+    def get_template(self, template_id: str,
+                     templates: Optional[list] = None) -> Optional[dict]:
+        for t in (templates if templates is not None else self.list_templates()):
+            if t.get("id") == template_id:
+                return t
+        return None
+
+    def template_preview_png(self, template_id: str, scale: int = 2) -> Optional[bytes]:
+        tpl = self.get_template(template_id)
+        if tpl is None:
+            return None
+        return self.layout_preview_png(tpl, scale=scale)
+
+    def _is_builtin_template(self, template_id: str) -> bool:
+        return any(t.get("id") == template_id for t in D.get_templates())
+
+    def save_template(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("模板数据必须是 JSON 对象")
+        tid = str(payload.get("id") or "")
+        if tid and self._is_builtin_template(tid):
+            raise ValueError("内置模板只读，请另存为新模板")
+        return self.store.save_custom_template(payload)
+
+    def update_template(self, template_id: str, payload: dict) -> dict:
+        if self._is_builtin_template(template_id):
+            raise ValueError("内置模板只读")
+        return self.store.update_custom_template(template_id, payload or {})
+
+    def delete_template(self, template_id: str) -> bool:
+        if self._is_builtin_template(template_id):
+            raise ValueError("内置模板只读，不能删除")
+        return self.store.delete_custom_template(template_id)
+
     def simulated_preview_png(self, device_id: str, scale: int = 3,
                               overrides: Optional[dict] = None,
                               layout: Optional[dict] = None) -> bytes:
